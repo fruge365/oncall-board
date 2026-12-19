@@ -1,0 +1,77 @@
+{
+  "schema_version": "1.0",
+  "description": "值班牌云端 Agent 的工具集。全部只读，唯一例外是 mute_alerts。字段沿用 OpenAI function calling 格式，涂鸦云 Agent 可直接映射。",
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_status_report",
+        "description": "取四个灯位的当前状态、关键指标与最近更新时间。回答任何关于整体情况的问题前都要先调用。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "device_id": { "type": "string", "description": "设备标识，默认取当前会话绑定设备" }
+          },
+          "required": []
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "get_backup_status",
+        "description": "取最近一次备份任务的结论、完成时间与体积。用于回答“昨晚备份跑了吗”这类问题。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "target_id": { "type": "string", "description": "备份目标标识，缺省为 backup" }
+          },
+          "required": []
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "get_pipeline_status",
+        "description": "取代码仓库最近一次流水线的结论、失败步骤与失败原因摘要。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "target_id": { "type": "string", "description": "仓库目标标识，缺省为 repo" }
+          },
+          "required": []
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "get_disk_trend",
+        "description": "取磁盘使用率的历史序列与当前增速，用于估算写满剩余天数。回答“磁盘还剩多少”时必须调用，不要只报百分比。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "target_id": { "type": "string", "description": "主机目标标识，缺省为 host" },
+            "days": { "type": "integer", "description": "回看天数，默认 7，最大 30" }
+          },
+          "required": []
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "mute_alerts",
+        "description": "静音告警提示音指定时长，灯位状态照常更新。只有用户明确说“静音”时才调用。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "minutes": { "type": "integer", "description": "静音分钟数，默认 120，最大 480" }
+          },
+          "required": []
+        }
+      }
+    }
+  ]
+}

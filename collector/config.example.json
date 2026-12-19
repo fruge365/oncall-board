@@ -1,0 +1,41 @@
+{
+  "device_id": "dutyboard-01",
+  "report_url": "https://your-endpoint.example.com/report",
+  "report_token": "",
+  "state_file": ".state.json",
+  "targets": [
+    {
+      "id": "repo",
+      "name": "代码仓库",
+      "type": "gitlab",
+      "base_url": "http://127.0.0.1:2222",
+      "project": "group/project",
+      "token_env": "GITLAB_TOKEN",
+      "fail_to_down": 3
+    },
+    {
+      "id": "mirror",
+      "name": "内网镜像",
+      "type": "http",
+      "url": "http://127.0.0.1:8080/health",
+      "expect_status": 200,
+      "fail_to_down": 3
+    },
+    {
+      "id": "host",
+      "name": "云主机",
+      "type": "disk",
+      "path": "/",
+      "degraded_at": 85,
+      "down_at": 95
+    },
+    {
+      "id": "backup",
+      "name": "备份",
+      "type": "file_age",
+      "path": "/var/backups/latest.tar.gz",
+      "degraded_age_hours": 20,
+      "max_age_hours": 24
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+*.swp
+
+# 编译产物
+firmware/build/
+*.o
+*.obj
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 本地配置与状态（含 token，不入库）
+collector/config.json
+*.state.json
+.env
