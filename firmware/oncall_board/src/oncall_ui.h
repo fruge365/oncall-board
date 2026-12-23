@@ -1,0 +1,47 @@
+/*
+ * oncall_ui.h — 「值班牌」三个画面
+ *
+ * 严格对应参赛方案第 3 章的界面定义：
+ *   3.1 常驻层：左上特大字时间、右上日期与星期、一行今日节点
+ *   3.2 四个灯位：名称 + 符号 + 一个数字；符号四种（实心圆/空心圆/叉/问号）
+ *   3.3 告警页：整屏反白，三行字，停住不消失
+ *   3.4 问答页：问题 + 最多四行答案
+ *
+ * 设备不发声，所有反馈都在屏上。
+ */
+
+#ifndef ONCALL_UI_H
+#define ONCALL_UI_H
+
+#include <stdint.h>
+
+/* 灯位符号，对应方案表 1 */
+typedef enum {
+    ONCALL_SYM_OK = 0,    /* 实心圆：指标在阈值内 */
+    ONCALL_SYM_WARN = 1,  /* 空心圆：降级 */
+    ONCALL_SYM_DOWN = 2,  /* 叉：失联 */
+    ONCALL_SYM_UNKNOWN = 3, /* 问号：采集端超时未上报 */
+} oncall_sym_t;
+
+typedef struct {
+    oncall_sym_t sym;
+    const char  *name;  /* 代码仓库 / 内网镜像 / 云主机 / 备份任务 */
+    const char  *value; /* 一个数字或一句短语 */
+} oncall_lamp_t;
+
+/* 常驻页 */
+void oncall_ui_home(uint8_t *fb, const char *clock, const char *date, const char *node,
+                    const oncall_lamp_t *lamps, int lamp_count);
+
+/* 告警页：整屏反白，停住等人来看 */
+void oncall_ui_alert(uint8_t *fb, const char *title, const char *detail, const char *hint);
+
+/* 问答页：问题在上；value 非空时作为大号主数字，lines 为补充说明（最多三行）。
+ * progress 为 0..100 时在底部画一根占用条，-1 表示不画。 */
+void oncall_ui_answer(uint8_t *fb, const char *question, const char *value, int progress,
+                      const char *const *lines, int line_count);
+
+/* 听中页：按下说话时的即时反馈，避免按了没反应 */
+void oncall_ui_listen(uint8_t *fb);
+
+#endif /* ONCALL_UI_H */

@@ -36,8 +36,11 @@ ASCII = "".join(chr(c) for c in range(0x20, 0x7F))
 
 # 问答是自由文本，字表不能猜。12/24 两档覆盖 GB2312 一级常用字（3755 字），
 # 日常中文基本全在里面；72 档只给告警页的「失联」和早报标题。
-SIZES = [(12, "level1"), (24, "level1"), (72, "title")]
+SIZES = [(12, "level1"), (24, "level1"), (48, "digits"), (72, "title")]
 TITLE_ONLY = "失联夜班报告"
+# 48px 只放数字与符号：时间、百分比这类大字号内容单独出字模，
+# 避免用 24px 双倍放大后斜线和圆弧裂成方块（% 看着像被切掉一半）
+DIGITS_ONLY = "0123456789%.:-+/ "
 
 FONT_CANDIDATES = [
     "/System/Library/Fonts/STHeiti Medium.ttc",
@@ -72,17 +75,27 @@ def pick_font(size):
 def render(ch, size, font):
     """单个字符 -> (位图, 墨点数)。
 
-    西文按半角宽度排版：画布宽 size/2。版式计算用的也是「全角 1 格、
-    半角 0.5 格」，两边必须一致，否则文字会超出算好的位置。
+    西文按半角宽度排版：目标是 size/2 宽。但字体里不少西文字形（尤其 %、
+    @、W）比半角宽得多，直接按 size/2 开画布会把右半边裁掉——之前屏上
+    百分号只剩左半就是这个原因。所以先按字形实际宽度画满，再横向压到
+    目标宽度，宁可瘦一点也不缺笔画。
     """
-    w = size // 2 if ord(ch) < 0x80 else size
+    target_w = size // 2 if ord(ch) < 0x80 else size
+
+    bbox = font.getbbox(ch, anchor="ls")
+    need_w = max(target_w, bbox[2] + 2, 1)
+
     ascent, descent = font.getmetrics()
-    canvas = Image.new("L", (w, size), 255)
+    canvas = Image.new("L", (need_w, size), 255)
     draw = ImageDraw.Draw(canvas)
     # 基线对齐，字形顶部不会因为字符不同而跳动
     baseline = min(ascent, size - 1)
     draw.text((0, baseline), ch, font=font, fill=0, anchor="ls")
 
+    if need_w != target_w:
+        canvas = canvas.resize((target_w, size), Image.LANCZOS)
+
+    w = target_w
     stride = (w + 7) // 8
     data = bytearray(stride * size)
     px = canvas.load()
@@ -117,6 +130,8 @@ def build():
         base = set(CHARS) | set(ASCII)
         if scope == "level1":
             chars = sorted(base | set(level1_chars()))
+        elif scope == "digits":
+            chars = sorted(base & set(DIGITS_ONLY))
         else:
             chars = sorted(base & set(TITLE_ONLY))
 
@@ -152,7 +167,7 @@ def build():
 def main():
     text = build()
     here = os.path.dirname(os.path.abspath(__file__))
-    target = os.path.join(here, "..", "src", "font_cn.h")
+    target = os.path.join(here, "..", "oncall_board", "src", "font_cn.h")
     target = os.path.abspath(target)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, "w") as fh:

@@ -1,0 +1,214 @@
+/*
+ * oncall_ui.c — 「值班牌」画面排版
+ *
+ * 400x300。左侧留 16，右侧收到 384。
+ *
+ * 设计取向：
+ * 1. 只有黑白，所以靠字号差建立层次，不靠线框堆砌。分隔线只留两条
+ *    （时间带下方、底栏上方），灯位之间用行距分开。
+ * 2. 时间是刻意放大的唯一元素；其余全部退到 24px / 12px 两档。
+ * 3. 右侧数字统一 24px 并与名称同基线，避免小字被忽略。
+ */
+
+#include "oncall_ui.h"
+
+#include <stddef.h>
+
+#include "font.h"
+#include "ui_frame.h"
+
+#define MARGIN_X 16
+#define RIGHT_X (UI_W - MARGIN_X)
+
+/* 画一个灯位符号，cy 为垂直中心 */
+static void draw_symbol(uint8_t *fb, oncall_sym_t sym, int cx, int cy, int black)
+{
+    const int r = 8;
+
+    switch (sym) {
+    case ONCALL_SYM_OK:
+        ui_circle(fb, cx, cy, r, black, 1);
+        break;
+
+    case ONCALL_SYM_WARN:
+        /* 两圈叠出「有环但线粗」的观感，远看才认得出是空心 */
+        ui_circle(fb, cx, cy, r, black, 0);
+        ui_circle(fb, cx, cy, r - 1, black, 0);
+        break;
+
+    case ONCALL_SYM_DOWN:
+        /* 两条 45 度粗线交叉 */
+        for (int i = -r; i <= r; i++) {
+            ui_pixel(fb, cx + i, cy + i, black);
+            ui_pixel(fb, cx + i, cy + i + 1, black);
+            ui_pixel(fb, cx + i, cy - i, black);
+            ui_pixel(fb, cx + i, cy - i + 1, black);
+        }
+        break;
+
+    case ONCALL_SYM_UNKNOWN:
+    default:
+        /* 问号走字体。半角逻辑宽 12，故左移 6 才落在符号轴上；
+         * 问号的墨迹重心偏上（圆弧重、底点轻），比中线再压低 1px */
+        font_draw(fb, "?", cx - 6, cy - 11, FONT_M, black);
+        break;
+    }
+}
+
+void oncall_ui_home(uint8_t *fb, const char *clock, const char *date, const char *node,
+                    const oncall_lamp_t *lamps, int lamp_count)
+{
+    ui_clear(fb, 1);
+
+    /* 3.1 左上特大字时间：全屏唯一的 48px */
+    font_draw(fb, clock, MARGIN_X - 3, 2, FONT_N, 1);
+
+    /* 右上日期：12px 小字，贴着时间右侧留白，不去抢视觉 */
+    if (date != NULL) {
+        int dw = font_text_width(date, FONT_S);
+        font_draw(fb, date, RIGHT_X - dw, 14, FONT_S, 1);
+    }
+
+    /* 3.1 今日节点：紧贴时间下方一行小字 */
+    if (node != NULL) {
+        font_draw(fb, node, MARGIN_X, 56, FONT_S, 1);
+    }
+
+    ui_hline(fb, MARGIN_X, 76, RIGHT_X - MARGIN_X, 1);
+
+    /* 3.2 四个灯位：符号 + 名称 + 一个数字。
+     * 不再画底栏：设备就在工位上，用法一眼就会，底部提示只是噪音。 */
+    const int row_h = 46;
+    int       cy    = 112;
+    for (int i = 0; i < lamp_count && i < 4; i++) {
+        draw_symbol(fb, lamps[i].sym, MARGIN_X + 9, cy, 1);
+
+        /* 名称 24px，与符号同轴 */
+        font_draw(fb, lamps[i].name, MARGIN_X + 30, cy - 12, FONT_M, 1);
+
+        /* 右侧数字同 24px，右对齐 */
+        if (lamps[i].value != NULL) {
+            int vw = font_text_width(lamps[i].value, FONT_M);
+            font_draw(fb, lamps[i].value, RIGHT_X - vw, cy - 12, FONT_M, 1);
+        }
+
+        cy += row_h;
+    }
+}
+
+void oncall_ui_alert(uint8_t *fb, const char *title, const char *detail, const char *hint)
+{
+    /* 3.3 整屏反白：出事才翻，翻过来就停住。
+     * 三行全部居中，反白页上居中比左对齐更有「被通知」的感觉。 */
+    ui_clear(fb, 0);
+
+    /* 第一行大字：哪一台 */
+    if (title != NULL) {
+        int tw = font_text_width(title, FONT_L);
+        font_draw(fb, title, (UI_W - tw) / 2, 64, FONT_L, 0);
+    }
+
+    /* 第二行：问题和起始时间 */
+    if (detail != NULL) {
+        int dw = font_text_width(detail, FONT_M);
+        font_draw(fb, detail, (UI_W - dw) / 2, 148, FONT_M, 0);
+    }
+
+    /* 反白页上的线要粗一点才立得住 */
+    ui_fill_rect(fb, MARGIN_X, 198, RIGHT_X - MARGIN_X, 2, 0);
+
+    /* 第三行：怎么关掉它 */
+    if (hint != NULL) {
+        int hw = font_text_width(hint, FONT_M);
+        font_draw(fb, hint, (UI_W - hw) / 2, 226, FONT_M, 0);
+    }
+}
+
+void oncall_ui_answer(uint8_t *fb, const char *question, const char *value, int progress,
+                      const char *const *lines, int line_count)
+{
+    ui_clear(fb, 1);
+
+    /* 问题用小字留在顶部，方便事后确认刚才问的是哪一句 */
+    if (question != NULL) {
+        font_draw(fb, question, MARGIN_X, 14, FONT_S, 1);
+    }
+    ui_hline(fb, MARGIN_X, 36, RIGHT_X - MARGIN_X, 1);
+
+    /* 有占用条时内容区收窄，把条留给底部 */
+    const int top    = 44;
+    const int bottom = (progress >= 0) ? 214 : 272;
+    const int n      = (line_count > 3) ? 3 : line_count;
+
+    int block = 0;
+    if (value != NULL) {
+        block += 62;
+    }
+    block += n * 44;
+
+    int y = top + ((bottom - top) - block) / 2;
+    if (y < top) {
+        y = top;
+    }
+
+    /* 大数字与下面的文字共用一条左边界。
+     * 48px 数字是从 24px 字模放大来的，字框里本身带几像素左留白，
+     * 所以往左退 6px，墨迹才跟 24px 文字对得上。 */
+    if (value != NULL) {
+        font_draw(fb, value, MARGIN_X - 6, y, FONT_N, 1);
+        y += 62;
+    }
+
+    /* 补充说明：24px，全部从同一条左边界起排。
+     * 以空格开头的行视为上一行的续行，缩进一级。 */
+    for (int i = 0; i < n; i++) {
+        const char *s = lines[i];
+        if (s == NULL || s[0] == '\0') {
+            continue;
+        }
+
+        int         cont = (s[0] == ' ');
+        const char *body = s;
+        while (*body == ' ') {
+            body++;
+        }
+
+        font_draw(fb, body, MARGIN_X + (cont ? 24 : 0), y, FONT_M, 1);
+        y += 44;
+    }
+
+    /* 占用条：黑框 + 实心填充，墨水屏上比再写一句「剩 12%」直观 */
+    if (progress >= 0) {
+        const int bar_y = 232;
+        const int bar_h = 18;
+        const int bar_w = RIGHT_X - MARGIN_X;
+
+        if (progress > 100) {
+            progress = 100;
+        }
+        ui_rect(fb, MARGIN_X, bar_y, bar_w, bar_h, 1);
+        ui_rect(fb, MARGIN_X + 1, bar_y + 1, bar_w - 2, bar_h - 2, 1);
+        ui_fill_rect(fb, MARGIN_X + 2, bar_y + 2, (bar_w - 4) * progress / 100, bar_h - 4, 1);
+    }
+}
+
+void oncall_ui_listen(uint8_t *fb)
+{
+    /* 整屏反白：一眼就知道设备在收话，而且不用它发声 */
+    ui_clear(fb, 0);
+
+    const char *title = "在听";
+    int         tw    = font_text_width(title, FONT_L);
+    font_draw(fb, title, (UI_W - tw) / 2, 76, FONT_L, 0);
+
+    const char *sub = "说完请松开";
+    int         sw  = font_text_width(sub, FONT_M);
+    font_draw(fb, sub, (UI_W - sw) / 2, 148, FONT_M, 0);
+
+    /* 四根高低不齐的柱子当声波，比一排方框更像「正在采」 */
+    static const int bars[] = {10, 22, 32, 16};
+    int              x      = UI_W / 2 - 32;
+    for (int i = 0; i < 4; i++) {
+        ui_fill_rect(fb, x + i * 18, 236 - bars[i], 10, bars[i], 0);
+    }
+}
