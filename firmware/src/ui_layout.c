@@ -92,7 +92,8 @@ int ui_layout_ambient(const board_model_t *model, display_list_t *dl)
 
         unit_w = text_px_width(buf, FONT_M);
         if (lamp->unit[0] != '\0') {
-            push_text(dl, lamp->unit, metric_x + unit_w + 2, 200, FONT_S, 0);
+            /* 单位贴数字右缘：半角字模本身带左侧留白，+2 会显得隔了一条河 */
+            push_text(dl, lamp->unit, metric_x + unit_w - 2, 202, FONT_S, 0);
         }
     }
 

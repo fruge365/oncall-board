@@ -51,12 +51,14 @@
 ```
 collector/     服务器侧采集脚本（Python 标准库，可直接跑）
 agent/         云端 Agent 提示词、工具定义、四行压缩器
-firmware/      设备端
-  src/         应用层：版式计算、绘制指令队列、状态机（C99，只依赖标准库）
-  port/        TuyaOpen 适配层骨架，等硬件到位填 TODO
-  tools/       电脑上的预览渲染器 + PBM 转 BMP
-  tests/       状态机断言测试
-docs/          架构、版式规范、三屏预览图
+firmware/
+  src/         应用层：版式计算、绘制指令队列、状态机、1bpp 帧、字模渲染
+               纯 C99，只依赖标准库，电脑上就能编译和测试
+  src/font_cn.h  生成的子集字模（GB2312 一级字 + ASCII），别手改
+  esp-idf/     可直接编译烧录的 ESP-IDF 工程（NOTE4 板级 + 主循环）
+  tools/       渲染工具：半调版式预览、真字模渲染、字模生成、PBM 转 BMP
+  tests/       状态机 / 帧缓冲 / 字模三套断言
+docs/          架构、版式规范、烧录指南、渲染图
 ```
 
 ### 分层原则
@@ -104,11 +106,32 @@ open build/ambient.bmp
 |---|---|---|
 | ![常驻页](docs/preview/ambient.png) | ![告警页](docs/preview/alert.png) | ![问答页](docs/preview/answer.png) |
 
-### 状态机测试
+### 真字模渲染
+
+`make preview` 里的文字是色块占位，只看版式。要看**上屏后真实的像素**：
+
+```bash
+cd firmware && make real
+open build/real_ambient.png      # macOS 先 sips -s format png build/real_ambient.bmp --out build/real_ambient.png
+```
+
+它走的是设备上完全相同的路径：版式 → 1bpp 帧 → 子集字模 → 15000 字节帧缓冲。
+
+| 常驻页 | 告警页 | 问答页 |
+|---|---|---|
+| ![常驻页](docs/preview/real_ambient.png) | ![告警页](docs/preview/real_alert.png) | ![问答页](docs/preview/real_answer.png) |
+
+### 状态机 / 帧缓冲 / 字模测试
 
 ```bash
 cd firmware && make test
 ```
+
+### 烧录到设备
+
+见 [docs/flashing.md](docs/flashing.md)。要点三句话：
+先 `esptool read_flash` 备份完整 16MB；把官方 `zectrix_epd` 组件拷进 `firmware/esp-idf/components/`；
+`idf.py -p /dev/cu.usbmodem* flash monitor`。
 
 ---
 
@@ -122,9 +145,13 @@ cd firmware && make test
 | 版式计算与绘制指令 | 已实现，三屏预览已出图 |
 | 状态机与静音逻辑 | 已实现，带测试 |
 | Agent 提示词与工具定义 | 已实现 |
-| 预览渲染器与 PBM 转换 | 已实现 |
-| TuyaOpen 适配层 | 骨架已写，等硬件填 TODO |
-| 语音链路 | 待硬件到位后实现 |
+| 1bpp 帧缓冲与局刷差异计算 | 已实现，带像素级测试 |
+| 子集字模（GB2312 一级 + ASCII） | 已生成，12/24px 全量、48px 由 24px 放大 |
+| 字模渲染 | 已实现，真字模四屏渲染已出图 |
+| ESP-IDF 工程与 NOTE4 板级 | 已写，含按键 / 电源锁存 / RTC |
+| 屏驱动对接 | 待放入官方组件后补 5 行 TODO |
+| 涂鸦云接入（DP） | 未开始 |
+| 语音链路 | 未开始 |
 | 小程序配置面板 | 未开始 |
 
 ---
