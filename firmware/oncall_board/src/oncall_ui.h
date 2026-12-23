@@ -36,6 +36,10 @@ void oncall_ui_home(uint8_t *fb, const char *clock, const char *date, const char
 /* 告警页：整屏反白，停住等人来看 */
 void oncall_ui_alert(uint8_t *fb, const char *title, const char *detail, const char *hint);
 
+/* 启动自检页：把授权码读取结果直接画出来。
+ * 串口被协处理器占着看不到应用日志，只能靠屏幕确认。 */
+void oncall_ui_boot(uint8_t *fb, const char *title, const char *line1, const char *line2);
+
 /* 问答页：问题在上；value 非空时作为大号主数字，lines 为补充说明（最多三行）。
  * progress 为 0..100 时在底部画一根占用条，-1 表示不画。 */
 void oncall_ui_answer(uint8_t *fb, const char *question, const char *value, int progress,

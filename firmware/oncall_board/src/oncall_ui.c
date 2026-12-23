@@ -124,6 +124,26 @@ void oncall_ui_alert(uint8_t *fb, const char *title, const char *detail, const c
     }
 }
 
+void oncall_ui_boot(uint8_t *fb, const char *title, const char *line1, const char *line2)
+{
+    ui_clear(fb, 1);
+
+    if (title != NULL) {
+        int tw = font_text_width(title, FONT_L);
+        font_draw(fb, title, (UI_W - tw) / 2, 88, FONT_L, 1);
+    }
+
+    if (line1 != NULL) {
+        int w = font_text_width(line1, FONT_M);
+        font_draw(fb, line1, (UI_W - w) / 2, 158, FONT_M, 1);
+    }
+
+    if (line2 != NULL) {
+        int w = font_text_width(line2, FONT_S);
+        font_draw(fb, line2, (UI_W - w) / 2, 204, FONT_S, 1);
+    }
+}
+
 void oncall_ui_answer(uint8_t *fb, const char *question, const char *value, int progress,
                       const char *const *lines, int line_count)
 {

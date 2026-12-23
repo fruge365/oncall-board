@@ -13,6 +13,7 @@
  * 3. 指示灯暂未接入：tdl_led 调用会触发设备重启，待单独排查后再加。
  */
 
+#include <stdio.h>
 #include <string.h>
 
 #include "board_com_api.h"
@@ -22,6 +23,7 @@
 #include "tdl_button_manage.h"
 #include "tdl_display_manage.h"
 #include "tkl_output.h"
+#include "tuya_authorize.h"
 #include "ui_frame.h"
 
 /* 名字来自 Kconfig：显示设备 DISPLAY_NAME 默认 "display" */
@@ -139,12 +141,51 @@ static void draw_current_page(void)
     }
 }
 
+/* 日志走明文：tkl_log_output 是 TuyaOS 的二进制编码，串口里读不出内容，
+ * 排查授权码 / 联网 / AI 事件时完全看不到东西。改成直接写 UART0。 */
+static void app_uart_puts(const char *s)
+{
+    if (s == NULL) {
+        return;
+    }
+    tal_uart_write(TUYA_UART_NUM_0, (const uint8_t *)s, strlen(s));
+}
+
+static void app_log_output(const char *str)
+{
+    app_uart_puts(str);
+}
+
 static void user_main(void)
 {
-    tal_log_init(TAL_LOG_LEVEL_DEBUG, 1024, (TAL_LOG_OUTPUT_CB)tkl_log_output);
+    tal_log_init(TAL_LOG_LEVEL_DEBUG, 1024, (TAL_LOG_OUTPUT_CB)app_log_output);
+
+    /* 顺序照官方 tuya_t5_pocket_ai：kv 必须最先，authorize 读的是 kv 里的分区；
+     * 之前跳过 kv 直接 authorize_init，设备进了无限重启循环。 */
+    tal_kv_init(&(tal_kv_cfg_t){
+        .seed = "vmlkasdh93dlvlcy",
+        .key  = "dflfuap134ddlduq",
+    });
+    tal_sw_timer_init();
+    tal_workq_init();
+    tal_time_service_init();
+
+    /* 裸写一段，确认串口能不能把应用日志送出来 */
+    app_uart_puts("\r\n[oncall] boot\r\n");
 
     /* 板级自己知道屏和按键接在哪几根脚上，这里不用点名任何引脚 */
     board_register_hardware();
+
+    /* 探这块定制板出厂有没有烧 TuyaOpen 授权码：读到 UUID 才能连涂鸦云，
+     * 语音问答也才有得做。 */
+    tuya_authorize_init();
+    tuya_iot_license_t license = {0};
+    OPERATE_RET        lrt     = tuya_authorize_read(&license);
+
+    char msg[160];
+    snprintf(msg, sizeof(msg), "[oncall] auth rt=%d uuid=%s\r\n", lrt,
+             (lrt == OPRT_OK && license.uuid != NULL) ? license.uuid : "(none)");
+    app_uart_puts(msg);
 
     TDL_DISP_HANDLE_T disp = tdl_disp_find_dev(sg_disp_name);
     if (disp == NULL) {
@@ -157,6 +198,18 @@ static void user_main(void)
         PR_ERR("open display failed, rt=%d", rt);
         return;
     }
+
+    /* 授权结果直接上屏停 5 秒：串口被协处理器占着，看不到应用日志，
+     * 屏幕是唯一能确认「这块板能不能连涂鸦云」的通道。 */
+    if (lrt == OPRT_OK && license.uuid != NULL) {
+        oncall_ui_boot(sg_fb, "已授权", "可连涂鸦云", license.uuid);
+    } else {
+        char rt_line[48];
+        snprintf(rt_line, sizeof(rt_line), "读取返回 %d", (int)lrt);
+        oncall_ui_boot(sg_fb, "未授权", "只有本地功能", rt_line);
+    }
+    flush_frame(disp);
+    tal_system_sleep(5000);
 
     TDL_DISP_DEV_INFO_T info = {0};
     tdl_disp_dev_get_info(disp, &info);
