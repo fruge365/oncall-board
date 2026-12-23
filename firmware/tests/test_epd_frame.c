@@ -172,6 +172,41 @@ int main(void)
     CHECK(ink > 500, "常驻页应画出内容");
     CHECK(ink < EPD_W * EPD_H / 2, "黑白屏上墨量应远小于一半，否则太糊");
 
+    /* 11. 局刷抠图：紧密位图，每行从新字节开始，不能沿用整帧的 50 字节行长 */
+    {
+        static uint8_t crop[EPD_FRAME_BYTES];
+        epd_frame_clear(frame);
+        epd_frame_rect(frame, 13, 7, 10, 5, 1);
+        int n = epd_frame_crop(frame, 13, 7, 10, 5, crop, (int)sizeof(crop));
+        CHECK(n == 2 * 5, "10 像素宽应为 2 字节一行");
+
+        int ok = 1;
+        for (int i = 0; i < 5; i++) {
+            for (int j = 0; j < 10; j++) {
+                int src_bit = bit_at(frame, 13 + j, 7 + i);
+                int dst_bit = (crop[i * 2 + (j >> 3)] >> (7 - (j & 7))) & 1;
+                if (src_bit != dst_bit) {
+                    ok = 0;
+                }
+            }
+        }
+        CHECK(ok, "抠图后每个像素应与原帧一致");
+        CHECK(crop[0] == 0x00 && crop[1] == 0x3F, "10 位黑 + 行尾 6 位补白");
+
+        epd_frame_clear(frame);
+        epd_frame_pixel(frame, 100, 100, 1);
+        epd_frame_pixel(frame, 101, 100, 1);
+        epd_frame_pixel(frame, 102, 100, 1);
+        n = epd_frame_crop(frame, 100, 100, 3, 1, crop, (int)sizeof(crop));
+        CHECK(n == 1, "3 像素宽只占 1 字节");
+        CHECK(crop[0] == 0x1F, "3 位黑 + 行尾 5 位补白 = 0x1F");
+
+        CHECK(epd_frame_crop(frame, 395, 10, 10, 10, crop, (int)sizeof(crop)) < 0,
+              "超出右边界应拒绝");
+        CHECK(epd_frame_crop(frame, 10, 10, 10, 10, crop, 2) < 0,
+              "目标缓冲不足应拒绝");
+    }
+
     if (failures == 0) {
         printf("全部通过\n");
         return 0;

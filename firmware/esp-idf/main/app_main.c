@@ -139,7 +139,7 @@ void app_main(void)
         ESP_LOGW(TAG, "RTC 时间无效，屏上先显示 00:00");
         s_model.hour = 0;
         s_model.minute = 0;
-        strcpy(s_model.weekday, "未校时");
+        snprintf(s_model.weekday, sizeof s_model.weekday, "%s", "未校时");
     }
 
     /* 开机整屏刷一次，建立局刷基准 */

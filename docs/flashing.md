@@ -20,6 +20,14 @@
 
 macOS 下端口名形如 `/dev/cu.usbmodem1101`：
 
+仓库里有现成脚本，它会自己等设备进下载模式、读回 16 MB、校验长度：
+
+```bash
+./firmware/tools/backup_flash.sh
+```
+
+手动做就是下面这些：
+
 ```bash
 # 装 esptool（任意一个 python 环境都行）
 python3 -m pip install --upgrade esptool
@@ -45,33 +53,66 @@ python3 -m venv ~/.venvs/esptool && ~/.venvs/esptool/bin/pip install esptool
     read_flash 0x0 0x1000000 note4-factory-backup.bin
 ```
 
-## 2. 装 ESP-IDF
+## 2. 装 ESP-IDF（国内网络怎么装才不等到天亮）
 
-参考工程要求 **ESP-IDF 5.4 或更高**。装完在终端里激活：
+从 GitHub clone 实测只有 28 KB/s，614 MB 的仓库要下六个小时。走 Espressif 国内 CDN 是 15 MB/s，
+一分钟的事。下面这套是在这台机器上实际跑通的。
 
 ```bash
+# 完整源码包（含全部 submodule，1.4GB）
+curl -L -o /tmp/esp-idf-v5.4.3.zip \
+  https://dl.espressif.cn/github_assets/espressif/esp-idf/releases/download/v5.4.3/esp-idf-v5.4.3.zip
+
+mkdir -p ~/esp && cd ~/esp && unzip -q /tmp/esp-idf-v5.4.3.zip
+mv esp-idf-v5.4.3 esp-idf
+```
+
+装工具链也要让下载走国内，否则卡在 GitHub 上：
+
+```bash
+cd ~/esp/esp-idf
+export IDF_GITHUB_ASSETS=dl.espressif.cn/github_assets
+./install.sh esp32s3
+```
+
+**这一步有两个坑：**
+
+- `install.sh` 默认拿 PATH 里的 `python3`。这台机器上是 3.14，IDF 5.4 带不动。
+  跑之前先 `export PATH=/usr/bin:$PATH`，用系统自带的 3.9。
+- IDF 不带 cmake/ninja，macOS 又没装 Homebrew 的话会报 `"cmake" must be available on the PATH`。
+  装进 IDF 自己的虚拟环境最省事：
+
+```bash
+~/.espressif/python_env/idf5.4_py3.9_env/bin/pip install \
+  -i https://pypi.tuna.tsinghua.edu.cn/simple cmake ninja
+```
+
+激活环境：
+
+```bash
+export PATH=~/.espressif/python_env/idf5.4_py3.9_env/bin:/usr/bin:$PATH
 . ~/esp/esp-idf/export.sh
-idf.py --version
+idf.py --version          # 应输出 ESP-IDF v5.4.3
 ```
 
-## 3. 把屏驱动组件放进来
+## 3. 屏驱动组件（已在仓库里，不用再拷）
 
-官方参考工程（MIT）：<https://github.com/itopinion/zectrix-note4-epd-demo>
+`firmware/esp-idf/components/zectrix_epd/` 就是这个组件，来自官方 MIT 参考工程
+<https://github.com/itopinion/zectrix-note4-epd-demo>，原样放在这里，保留 LICENSE。
 
-```bash
-git clone https://github.com/itopinion/zectrix-note4-epd-demo.git /tmp/note4-epd
+它暴露的接口（照 `include/zectrix_epd.h` 核对过，不是猜的）：
 
-# 只拷组件，不拷它的 demo 应用
-cp -R /tmp/note4-epd/components/zectrix_epd \
-      firmware/esp-idf/components/zectrix_epd
-```
+| 用途 | 函数 |
+|---|---|
+| 取默认引脚配置 | `zectrix_epd_get_default_config()` |
+| 创建 / 释放 | `zectrix_epd_new()` / `zectrix_epd_del()` |
+| 屏电源 | `zectrix_epd_power_on()` / `zectrix_epd_power_off()` |
+| 整屏黑白 | `zectrix_epd_refresh_full_1bpp(h, fb, 15000)` |
+| 局部黑白 | `zectrix_epd_refresh_partial_1bpp(h, &rect, pixels, size)` |
 
-拷完打开 `firmware/esp-idf/main/note4_board.c`，把 `note4_epd_refresh()` 里那段 `TODO` 补掉：
-组件的头文件里能查到整屏 1bpp、局刷 1bpp 两个刷新入口，把 15000 字节的帧（0 = 黑）
-和 `(x, y, w, h)` 传给它们就行。这一步大约 5 分钟。
-
-> 不拷组件也能编译通过：固件会正常跑、串口打日志，只是屏不亮。
-> 这样设计是为了让你先验证工具链和主循环，再处理屏。
+**局刷的参数不是整帧指针**：它要一块 `rect.width × rect.height` 的紧密位图，每行从新字节开始。
+直接传 400 像素宽的整帧会整体错位。`epd_frame_crop()` 就是干这个的，测试里覆盖了跨字节边界
+和宽度非 8 倍数两种情况。
 
 ## 4. 编译
 
@@ -81,7 +122,7 @@ idf.py set-target esp32s3
 idf.py build
 ```
 
-第一次编译会下载 ESP-IDF 的组件和工具链，几分钟到十几分钟。
+实测首次全量编译约 3 分钟，产物 646 KB（`oncall-board.bin`），4 MB 的应用分区还剩 85%。
 
 ## 5. 让板子进入下载模式
 
@@ -137,6 +178,17 @@ esptool.py --chip esp32s3 -p /dev/cu.usbmodem1101 -b 460800 \
 | 屏不动 | 局刷基准没建立 | 断电重启，让程序先做一次全刷 |
 | 开机几秒就断电 | 电源锁存 GPIO17 没保持 | 本工程已在初始化时拉高；自写固件别忘了这一步 |
 | 时间不走 | RTC 没电或没校时 | 换电池，或接云端校时 |
+
+## 还原成出厂待办固件
+
+```bash
+./firmware/tools/backup_flash.sh        # 只在需要重新备份时跑
+esptool --chip esp32s3 -p /dev/cu.usbserial-110 -b 460800 \
+    write-flash 0x0 firmware/backup/note4-factory-backup.bin
+```
+
+写回后按一下侧面 RESET 针孔。备份文件在 `firmware/backup/`，已加进 `.gitignore`——
+它只对这台设备有意义，别提交进仓库，但一定要另外存一份到网盘。
 
 ## 接到涂鸦云（下一步）
 

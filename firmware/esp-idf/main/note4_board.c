@@ -5,7 +5,7 @@
  *   1. 按键、电源锁存、RTC —— 只用 ESP-IDF 的公开驱动，函数名稳定，直接写。
  *   2. 屏驱动 —— 依赖 NOTE4 官方参考工程里的 zectrix_epd 组件。
  *      这里不猜它的函数名：组件存在时按已确认的四个生命周期函数接入，
- *      刷新入口留 TODO，照着组件头文件补两行即可（见 docs/flashing.md）。
+ *      刷新入口按组件头文件接入：整屏 1bpp / 局刷 1bpp，两者同步返回。
  */
 
 #include <string.h>
@@ -142,6 +142,8 @@ note4_time_t note4_rtc_read(void)
 
 /* ---------- 屏 ---------- */
 
+#include "epd_frame.h"
+
 #if __has_include("zectrix_epd.h")
 #include "zectrix_epd.h"
 #define NOTE4_HAVE_EPD 1
@@ -159,29 +161,69 @@ bool note4_epd_ready(void)
 int note4_epd_refresh(const uint8_t *frame_1bpp, int full,
                       int x, int y, int w, int h)
 {
+#if NOTE4_HAVE_EPD
+    /* 局刷要的是紧密位图，最大也就是整帧大小，静态放着别占栈 */
+    static uint8_t s_crop[ZECTRIX_EPD_1BPP_FRAME_BYTES];
+    static bool s_full_done = false;
+
+    if (s_epd == NULL || frame_1bpp == NULL) {
+        return -1;
+    }
+
+    if (full) {
+        if (zectrix_epd_power_on(s_epd) != ESP_OK) {
+            ESP_LOGE(TAG, "屏上电失败");
+            return -1;
+        }
+        esp_err_t err = zectrix_epd_refresh_full_1bpp(
+            s_epd, frame_1bpp, ZECTRIX_EPD_1BPP_FRAME_BYTES);
+        zectrix_epd_power_off(s_epd);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "全刷失败: %s", esp_err_to_name(err));
+            return -1;
+        }
+        s_full_done = true;
+        return 0;
+    }
+
+    /*
+     * 局刷必须建立在一次成功的全刷之上：SSD2683 内部要有一份基准，
+     * 否则局刷出来的是残影或整块花屏。没刷过就先补一次全刷。
+     */
+    if (!s_full_done) {
+        return note4_epd_refresh(frame_1bpp, 1, 0, 0, 0, 0);
+    }
+
+    int n = epd_frame_crop(frame_1bpp, x, y, w, h, s_crop, (int)sizeof s_crop);
+    if (n < 0) {
+        ESP_LOGW(TAG, "局刷区域非法: %d,%d %dx%d", x, y, w, h);
+        return -1;
+    }
+
+    zectrix_epd_rect_t rect = {
+        .x = x, .y = y, .width = w, .height = h,
+    };
+    if (zectrix_epd_power_on(s_epd) != ESP_OK) {
+        ESP_LOGE(TAG, "屏上电失败");
+        return -1;
+    }
+    esp_err_t err = zectrix_epd_refresh_partial_1bpp(
+        s_epd, &rect, s_crop, (size_t)n);
+    zectrix_epd_power_off(s_epd);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "局刷失败: %s", esp_err_to_name(err));
+        /* 局刷坏了就把基准作废，下一轮退回全刷 */
+        s_full_done = false;
+        return -1;
+    }
+    return 0;
+#else
     (void)frame_1bpp;
     (void)full;
     (void)x;
     (void)y;
     (void)w;
     (void)h;
-
-#if NOTE4_HAVE_EPD
-    if (s_epd == NULL || frame_1bpp == NULL) {
-        return -1;
-    }
-
-    /*
-     * TODO（放官方组件后 5 分钟就能补完）：
-     * 参考工程 components/zectrix_epd 暴露了整屏 1bpp、局刷 1bpp、整屏 4bpp
-     * 三个刷新入口，函数名以该组件头文件为准。这里要做的是：
-     *   1. 整屏刷：把 frame_1bpp（15000 字节，0=黑）交给整屏 1bpp 入口；
-     *   2. 局刷：把同一帧加上 (x,y,w,h) 交给局刷入口；
-     *   3. 两者都是同步调用，返回时 BUSY 握手已结束。
-     * 屏的电源用 zectrix_epd_power_on/off 控制，刷完立刻关，别让它一直供着。
-     */
-    return -1;
-#else
     return -1;
 #endif
 }

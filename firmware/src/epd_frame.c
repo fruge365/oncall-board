@@ -198,3 +198,41 @@ int epd_frame_diff(const uint8_t *prev, const uint8_t *cur,
     }
     return 1;
 }
+
+int epd_frame_crop(const uint8_t *fb, int x, int y, int w, int h,
+                   uint8_t *dst, int dst_size)
+{
+    if (fb == NULL || dst == NULL) {
+        return -1;
+    }
+    if (x < 0 || y < 0 || w <= 0 || h <= 0) {
+        return -1;
+    }
+    if (x + w > EPD_W || y + h > EPD_H) {
+        return -1;
+    }
+    int dst_stride = (w + 7) / 8;
+    int need = dst_stride * h;
+    if (dst_size < need) {
+        return -1;
+    }
+
+    for (int i = 0; i < h; i++) {
+        const uint8_t *src = fb + (size_t)(y + i) * EPD_STRIDE;
+        uint8_t *out = dst + (size_t)i * dst_stride;
+        /* 先铺白：宽度不是 8 的倍数时，行尾多出来的位就是白，
+         * 万一驱动按整字节读，多出来的是白边而不是一条黑线。 */
+        for (int j = 0; j < dst_stride; j++) {
+            out[j] = 0xFF;
+        }
+        for (int j = 0; j < w; j++) {
+            int sx = x + j;
+            int bit = (src[sx >> 3] >> (7 - (sx & 7))) & 1;
+            /* 1=白保持置位，只把黑（0）清掉，极性不变 */
+            if (!bit) {
+                out[j >> 3] &= (uint8_t)~(1u << (7 - (j & 7)));
+            }
+        }
+    }
+    return need;
+}

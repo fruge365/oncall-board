@@ -35,7 +35,7 @@ typedef struct {
     uint8_t minute;
     uint8_t month;
     uint8_t day;
-    char weekday[8];
+    char weekday[16]; /* 「星期三」是 9 字节，8 不够 */
     char note[BOARD_LINE_MAX];   /* 今日节点，例如 "14:00 发布" */
 
     lamp_t lamps[BOARD_LAMPS];

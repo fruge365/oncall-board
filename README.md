@@ -130,8 +130,9 @@ cd firmware && make test
 ### 烧录到设备
 
 见 [docs/flashing.md](docs/flashing.md)。要点三句话：
-先 `esptool read_flash` 备份完整 16MB；把官方 `zectrix_epd` 组件拷进 `firmware/esp-idf/components/`；
-`idf.py -p /dev/cu.usbmodem* flash monitor`。
+先 `firmware/tools/backup_flash.sh` 备份完整 16MB；
+装 IDF 5.4 走 `dl.espressif.cn` 的 CDN（GitHub 直连实测 28 KB/s，等不起）；
+`idf.py -p /dev/cu.usbserial-* flash monitor`。屏驱动组件已随仓库提供。
 
 ---
 

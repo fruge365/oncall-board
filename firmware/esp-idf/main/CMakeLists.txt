@@ -3,8 +3,8 @@
 # 应用层（ui_layout / epd_frame / font / state_machine）在 ../../src，
 # 这里只是把它们拉进 IDF 的编译单元，不放副本——一份代码两边用。
 
-set(ONCALL_SRC "${CMAKE_CURRENT_LIST_DIR}/../src")
-set(ONCALL_INC "${CMAKE_CURRENT_LIST_DIR}/../include")
+set(ONCALL_SRC "${CMAKE_CURRENT_LIST_DIR}/../../src")
+set(ONCALL_INC "${CMAKE_CURRENT_LIST_DIR}/../../include")
 
 idf_component_register(
     SRCS

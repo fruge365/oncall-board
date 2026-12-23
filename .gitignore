@@ -5,6 +5,10 @@ Thumbs.db
 
 # 编译产物
 firmware/build/
+firmware/esp-idf/build/
+# sdkconfig 由 set-target 生成，保留默认值文件就够了；.old 是备份不用管
+firmware/esp-idf/sdkconfig
+firmware/esp-idf/sdkconfig.old
 *.o
 *.obj
 
@@ -18,3 +22,6 @@ venv/
 collector/config.json
 *.state.json
 .env
+
+# 原厂固件备份，体积大且只对这台设备有意义，不入库
+firmware/backup/

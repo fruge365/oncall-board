@@ -39,4 +39,13 @@ void epd_frame_render(const display_list_t *dl, uint8_t *fb,
 int epd_frame_diff(const uint8_t *prev, const uint8_t *cur,
                    int *x, int *y, int *w, int *h);
 
+/*
+ * 把整帧里 (x,y,w,h) 这块抠成紧密位图，供局刷用。
+ * 屏的局刷接口要的是「w 像素宽、h 行、每行从新字节开始」的独立位图，
+ * 不能直接传整帧指针——整帧每行 50 字节，行首偏移对不上就会错位。
+ * 目标缓冲需要 ((w+7)/8)*h 字节。返回写入字节数，参数非法返回 -1。
+ */
+int epd_frame_crop(const uint8_t *fb, int x, int y, int w, int h,
+                   uint8_t *dst, int dst_size);
+
 #endif /* EPD_FRAME_H */
