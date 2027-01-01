@@ -218,8 +218,10 @@ static void build_time_strings(char *clock, int cn, char *date, int dn)
     POSIX_TM_S tm = {0};
     int        tz = 0;
 
-    /* 2023-11 之前的时间戳只可能是「RTC 掉电后的 1970」，不假装有钟 */
-    if (t < (TIME_T)1700000000) {
+    /* RTC 掉电后开机拿到的是个假时间（今天实测是 08:00:08，时间戳看着很新），
+     * 光靠时间戳大小判不出来，必须问「云端校过时没有」。
+     * 没校时就写「未校时」，别把 08:00 当真钟摆给人看 */
+    if (tal_time_check_time_sync() != OPRT_OK || t < (TIME_T)1700000000) {
         snprintf(clock, cn, "--:--");
         snprintf(date, dn, "未校时");
         return;
@@ -383,6 +385,8 @@ static bool iot_net_check(void)
 
 static OPERATE_RET flush_frame(TDL_DISP_HANDLE_T disp)
 {
+    uint32_t              t0  = now_ms();
+    OPERATE_RET           ret;
     TDL_DISP_FRAME_BUFF_T buf = {0};
     buf.type                  = DISP_FB_TP_SRAM;
     buf.fmt                   = TUYA_PIXEL_FMT_MONOCHROME;
@@ -393,7 +397,11 @@ static OPERATE_RET flush_frame(TDL_DISP_HANDLE_T disp)
     buf.len                   = UI_FRAME_BYTES;
     buf.frame                 = sg_fb;
 
-    return tdl_disp_dev_flush(disp, &buf);
+    ret = tdl_disp_dev_flush(disp, &buf);
+
+    /* 屏刷一次的实际耗时（含驱动等待 busy）：这是整机「多久能看出变化」的上限 */
+    PR_NOTICE("flush cost %ums ret=%d", (unsigned)(now_ms() - t0), ret);
+    return ret;
 }
 
 static void draw_current_page(void)
@@ -461,7 +469,7 @@ static void draw_current_page(void)
     case PAGE_HOME:
     default: {
         /* 没联网时第二行直接给配网指引：否则用户按了说话没反应，不知道为什么 */
-        const char   *node = sg_net_up ? "今日 14:00 发布窗口" : "待配网：用涂鸦App加设备";
+        const char   *node = sg_net_up ? "今日 14:00 发布窗口" : "待配网：用涂鸦应用加设备";
         char          clock[8];
         char          date[16];
         oncall_home_t hd;

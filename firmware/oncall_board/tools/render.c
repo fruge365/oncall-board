@@ -89,9 +89,12 @@ int main(void)
     oncall_ui_home(fb, &hd);
     dump_pbm("/tmp/ui_home_down.pbm");
 
-    /* 离线（未配网）整屏 */
+    /* 离线（未配网）：设备自己没网就不再探测云主机，那格必须是 --
+     * 而不是「失联」——失联说的是对面挂了，不是我们连不上 */
+    snprintf(v_host, sizeof(v_host), "%s", "--");
+    lamps[2].sym = ONCALL_SYM_UNKNOWN;
     hd.net_up  = 0;
-    hd.node    = "待配网：用涂鸦App加设备";
+    hd.node    = "待配网：用涂鸦应用加设备";
     hd.updated = "--:--";
     oncall_ui_home(fb, &hd);
     dump_pbm("/tmp/ui_home_off.pbm");

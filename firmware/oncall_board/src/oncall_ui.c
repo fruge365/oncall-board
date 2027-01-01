@@ -376,7 +376,7 @@ static int utf8_next(const char *p, uint32_t *cp)
 /* 按字宽折行，最多 max_lines 行；中文 24px、西文半格，靠 font_advance 给出 */
 static void draw_wrapped(uint8_t *fb, const char *s, int x, int y, int max_w, int max_lines)
 {
-    const int   line_h = 40;
+    const int   line_h = 44;
     const char *p      = s;
     int         cx     = x;
     int         line   = 1;
@@ -424,6 +424,6 @@ void oncall_ui_voice(uint8_t *fb, const char *heard, const char *reply)
         /* 还没收到回答：给一个明确的过程反馈 */
         const char *wait = "正在想…";
         int         ww   = font_text_width(wait, FONT_M);
-        font_draw(fb, wait, (UI_W - ww) / 2, 140, FONT_M, 1);
+        font_draw(fb, wait, (UI_W - ww) / 2, 152, FONT_M, 1);
     }
 }
