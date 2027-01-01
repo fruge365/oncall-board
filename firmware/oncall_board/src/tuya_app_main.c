@@ -1,30 +1,48 @@
 /*
  * tuya_app_main.c — 值班牌（OnCall Board）设备端入口
  *
- * 页面状态机：
- *   常驻页 <-> 告警页（上下键）
- *   按住确认键 -> 屏反白「在听」；松开 -> 留 1.5 秒再翻答案
+ * 两条运行路径：
+ *   A. 板子有涂鸦授权码 -> 连云 + 起 ai_chat（按住确认键说话，云端 ASR 出字、
+ *      LLM 流式回答上屏、TTS 自动朗读）。这是参赛要求的「真正调用平台服务」。
+ *   B. 没有授权码 -> 保留本地演示（按住确认键翻答案页），至少界面能看。
  *
- * 说明：
- * 1. 墨水屏整屏刷新一到两秒，按下与松开常落在同一帧里，所以「在听」这帧
- *    靠延时出答案保证可见。
- * 2. 松开判定用单击事件（button_repeat_valid_time=0，不做双击），不在
- *    PRESS_UP 里处理，避免事件层在按下/抬起抖动时反复回调。
- * 3. 指示灯暂未接入：tdl_led 调用会触发设备重启，待单独排查后再加。
+ * 线程划分（关键）：
+ *   - tuya_app_thread：初始化 + 云主循环 tuya_iot_yield（这个调用会阻塞，
+ *     空闲时 sleep 500ms、联网后阻塞在网络 poll，所以不能在这里画屏）
+ *   - ui 线程：50ms 轮询脏标志，脏了才重画并 flush。墨水屏刷一帧要一两秒，
+ *     单独放一个线程刷不会拖住云端心跳。
+ *
+ * AI 事件回调跑在 AI 自己的线程里，只改共享状态和脏标志，绝不在这里刷屏。
  */
 
 #include <stdio.h>
 #include <string.h>
 
 #include "board_com_api.h"
+#include "cJSON.h"
 #include "font.h"
 #include "oncall_ui.h"
 #include "tal_api.h"
+#include "tal_cli.h"
 #include "tdl_button_manage.h"
 #include "tdl_display_manage.h"
 #include "tkl_output.h"
+#include "tkl_wifi.h"
 #include "tuya_authorize.h"
+#include "tuya_iot.h"
 #include "ui_frame.h"
+
+#if defined(ENABLE_WIFI) && (ENABLE_WIFI == 1)
+#include "netconn_wifi.h"
+#endif
+#if defined(ENABLE_LIBLWIP) && (ENABLE_LIBLWIP == 1)
+#include "lwip_init.h"
+#endif
+#include "netmgr.h"
+
+#if defined(ENABLE_AI_COMPONENTS) && (ENABLE_AI_COMPONENTS == 1)
+#include "ai_chat_main.h"
+#endif
 
 /* 名字来自 Kconfig：显示设备 DISPLAY_NAME 默认 "display" */
 static char sg_disp_name[] = "display";
@@ -32,14 +50,27 @@ static char sg_disp_name[] = "display";
 /* 一帧 15000 字节，常驻静态区，避免反复分配 */
 static uint8_t sg_fb[UI_FRAME_BYTES];
 
+/* 云端产品 ID：先沿用官方 AI 桌面对话 demo 的 PID。
+ * 板子出厂如果跑的是别家的待办固件，PID 可能不同，激活不上就要换。 */
+#ifndef ONCALL_PRODUCT_ID
+#define ONCALL_PRODUCT_ID "zcsqsvltoy071a4j"
+#endif
+
 typedef enum {
     PAGE_HOME = 0,
     PAGE_ALERT = 1,
     PAGE_ANSWER = 2,
 } page_t;
 
+/* 语音状态：0 空闲 / 1 在听 / 2 思考 / 3 说话 */
+#define VOICE_IDLE 0
+#define VOICE_LISTEN 1
+#define VOICE_THINK 2
+#define VOICE_SPEAK 3
+
 /* 演示数据：四个灯位对应方案里要盯的四类目标。
- * 右侧按方案表 1 的口径只放「一个数字」，短语放到问答页去解释。 */
+ * 右侧按方案表 1 的口径只放「一个数字」，短语放到问答页去解释。
+ * 注意：这四个值目前仍是写死的演示值，接真实采集端之前不代表设备状态。 */
 static const oncall_lamp_t sg_lamps[] = {
     {ONCALL_SYM_OK, "代码仓库", "3"},
     {ONCALL_SYM_WARN, "内网镜像", "2h"},
@@ -47,56 +78,171 @@ static const oncall_lamp_t sg_lamps[] = {
     {ONCALL_SYM_UNKNOWN, "备份任务", "--"},
 };
 
-/* 演示答案：对齐方案表 3。按一次确认键在 A1（汇总）与 A2（磁盘）之间轮换，
- * 两种版式都能在屏上看到：一种纯文字行，一种大数字 + 注解。 */
+/* 本地降级模式的演示答案 */
 static const char *const sg_ans_a1[]  = {"备份正常", "镜像滞后 1 项", "磁盘 12%"};
 static const char *const sg_ans_a2[]  = {"约 6 天", " 按当前增速", NULL};
-static volatile int      sg_answer_no = -1; /* -1 让第一次按键落到 A1 */
+static volatile int      sg_answer_no = -1;
 
-/* 按键回调只改标志，绘制统一放在主循环 */
+static TDL_DISP_HANDLE_T sg_disp = NULL;
+
+/* ---- 跨线程共享状态（volatile，单一写入者） ---- */
 static volatile int      sg_dirty     = 1;
 static volatile int      sg_page      = PAGE_HOME;
-static volatile int      sg_listening = 0;
+static volatile int      sg_voice     = VOICE_IDLE;
+static volatile int      sg_listening = 0;   /* 本地降级模式的「在听」 */
+static volatile int      sg_net_up    = 0;   /* MQTT 是否已连上 */
+static volatile int      sg_ai_ready  = 0;   /* ai_chat 是否初始化成功 */
 static volatile uint32_t sg_answer_at = 0;
-static volatile uint32_t sg_back_at   = 0; /* 答案页停多久自动回常驻页 */
+static volatile uint32_t sg_back_at   = 0;
+static volatile uint32_t sg_home_at   = 0;   /* 语音答完后自动回首页的时刻 */
+
+/* 语音缓冲：云端回调里立刻拷贝，cJSON 的字符串随时会被释放，不能存指针 */
+static char sg_heard[96];   /* 识别到的用户原话 */
+static char sg_reply[320];  /* 累积的机器回答 */
+
+static tuya_iot_client_t  sg_client;
+static tuya_iot_license_t sg_license;
 
 static uint32_t now_ms(void)
 {
     return (uint32_t)tal_system_get_millisecond();
 }
 
-static void button_cb(char *name, TDL_BUTTON_TOUCH_EVENT_E event, void *argc)
+/* ---------------- 语音事件 ---------------- */
+
+#if defined(ENABLE_AI_COMPONENTS) && (ENABLE_AI_COMPONENTS == 1)
+static void append_reply(const AI_NOTIFY_TEXT_T *t)
 {
-    (void)argc;
-
-    if (name == NULL) {
+    if (t == NULL || t->data == NULL || t->datalen == 0) {
         return;
     }
 
-    if (strcmp(name, "button1") == 0) {
-        if (event == TDL_BUTTON_PRESS_DOWN) {
-            /* 按下即在听；即使马上松手，这一帧也会因为下面的延时被看到 */
-            sg_listening = 1;
-            sg_answer_at = 0;
-            sg_answer_no = (sg_answer_no + 1) % 2;
-            sg_dirty     = 1;
-        } else if (event == TDL_BUTTON_PRESS_SINGLE_CLICK && sg_listening) {
-            /* 松开：先停在「在听」，1.5 秒后再翻答案 */
-            sg_answer_at = now_ms() + 1500;
+    int cur = (int)strlen(sg_reply);
+    int n   = (int)t->datalen;
+
+    if (cur + n >= (int)sizeof(sg_reply)) {
+        n = (int)sizeof(sg_reply) - 1 - cur;
+    }
+    if (n <= 0) {
+        return;
+    }
+
+    memcpy(sg_reply + cur, t->data, n);
+    sg_reply[cur + n] = '\0';
+}
+
+static void ai_evt_cb(AI_NOTIFY_EVENT_T *evt)
+{
+    if (evt == NULL) {
+        return;
+    }
+
+    AI_NOTIFY_TEXT_T *t = (AI_NOTIFY_TEXT_T *)evt->data;
+
+    switch (evt->type) {
+    case AI_USER_EVT_MODE_STATE_UPDATE: {
+        int st = (int)(uintptr_t)evt->data;
+
+        if (st == AI_MODE_STATE_LISTEN) {
+            sg_voice   = VOICE_LISTEN;
+            sg_heard[0] = '\0';
+            sg_reply[0] = '\0';
+        } else if (st == AI_MODE_STATE_THINK) {
+            sg_voice = VOICE_THINK;
+        } else if (st == AI_MODE_STATE_SPEAK) {
+            sg_voice = VOICE_SPEAK;
+        } else {
+            sg_voice = VOICE_IDLE;
         }
-        return;
-    }
+        sg_dirty = 1;
+    } break;
 
-    /* 上下键：常驻页与告警页之间翻 */
-    if (event == TDL_BUTTON_PRESS_DOWN &&
-        (strcmp(name, "button2") == 0 || strcmp(name, "button3") == 0)) {
-        sg_listening = 0;
-        sg_answer_at = 0;
-        sg_back_at   = 0;
-        sg_page      = (sg_page == PAGE_HOME) ? PAGE_ALERT : PAGE_HOME;
-        sg_dirty     = 1;
+    /* 识别成功：event->data 直接就是用户说的那句话 */
+    case AI_USER_EVT_ASR_OK: {
+        sg_heard[0] = '\0';
+        if (t != NULL && t->data != NULL && t->datalen > 0) {
+            int n = (t->datalen < sizeof(sg_heard) - 1) ? (int)t->datalen : (int)sizeof(sg_heard) - 1;
+            memcpy(sg_heard, t->data, n);
+            sg_heard[n] = '\0';
+        }
+        sg_voice = VOICE_THINK;
+        sg_dirty = 1;
+    } break;
+
+    case AI_USER_EVT_ASR_EMPTY:
+    case AI_USER_EVT_ASR_ERROR: {
+        sg_heard[0] = '\0';
+        snprintf(sg_reply, sizeof(sg_reply), "没听清，请再说一遍");
+        sg_voice  = VOICE_IDLE;
+        sg_home_at = now_ms() + 5000;
+        sg_dirty  = 1;
+    } break;
+
+    /* LLM 回答是流式回来的：START 清空、DATA 追加、STOP 收尾 */
+    case AI_USER_EVT_TEXT_STREAM_START:
+    case AI_USER_EVT_TEXT_STREAM_DATA:
+    case AI_USER_EVT_TEXT_STREAM_STOP: {
+        if (evt->type == AI_USER_EVT_TEXT_STREAM_START) {
+            sg_reply[0] = '\0';
+            sg_voice    = VOICE_SPEAK;
+        }
+        append_reply(t);
+        sg_dirty = 1;
+    } break;
+
+    /* 一句话播完：留几秒让人看完文字，再自己回首页 */
+    case AI_USER_EVT_PLAY_END: {
+        sg_voice   = VOICE_IDLE;
+        sg_home_at = now_ms() + 6000;
+        sg_dirty   = 1;
+    } break;
+
+    default:
+        break;
     }
 }
+#endif
+
+/* ---------------- 云端事件 ---------------- */
+
+static void iot_evt_cb(tuya_iot_client_t *client, tuya_event_msg_t *event)
+{
+    (void)client;
+
+    if (event == NULL) {
+        return;
+    }
+
+    switch (event->id) {
+    case TUYA_EVENT_BIND_START:
+        /* 进配网了：屏上得告诉人「现在要拿手机来配」，否则一片安静 */
+        sg_net_up = 0;
+        sg_dirty  = 1;
+        break;
+
+    case TUYA_EVENT_MQTT_CONNECTED:
+        sg_net_up = 1;
+        sg_dirty  = 1;
+        break;
+
+    case TUYA_EVENT_MQTT_DISCONNECT:
+        sg_net_up = 0;
+        sg_dirty  = 1;
+        break;
+
+    default:
+        break;
+    }
+}
+
+static bool iot_net_check(void)
+{
+    netmgr_status_e status = NETMGR_LINK_DOWN;
+    netmgr_conn_get(NETCONN_AUTO, NETCONN_CMD_STATUS, &status);
+    return status != NETMGR_LINK_DOWN;
+}
+
+/* ---------------- 绘制 ---------------- */
 
 static OPERATE_RET flush_frame(TDL_DISP_HANDLE_T disp)
 {
@@ -115,6 +261,26 @@ static OPERATE_RET flush_frame(TDL_DISP_HANDLE_T disp)
 
 static void draw_current_page(void)
 {
+    /* 语音优先：只要不在空闲态，屏就该反映「在听 / 在想 / 在说」 */
+    if (sg_voice == VOICE_LISTEN) {
+        oncall_ui_listen(sg_fb);
+        return;
+    }
+    if (sg_voice == VOICE_THINK) {
+        oncall_ui_voice(sg_fb, sg_heard, NULL);
+        return;
+    }
+    if (sg_voice == VOICE_SPEAK) {
+        oncall_ui_voice(sg_fb, sg_heard, sg_reply);
+        return;
+    }
+
+    /* 空闲但屏上还留着一条回答（播完的 6 秒内）：继续显示，别一闪就没了 */
+    if (sg_reply[0] != '\0' && sg_home_at != 0) {
+        oncall_ui_voice(sg_fb, sg_heard, sg_reply);
+        return;
+    }
+
     if (sg_listening) {
         oncall_ui_listen(sg_fb);
         return;
@@ -134,94 +300,112 @@ static void draw_current_page(void)
         break;
 
     case PAGE_HOME:
-    default:
-        oncall_ui_home(sg_fb, "09:41", "12-23 周三", "今日 14:00 发布窗口", sg_lamps,
+    default: {
+        /* 没联网时第二行直接给配网指引：否则用户按了说话没反应，不知道为什么 */
+        const char *node = sg_net_up ? "今日 14:00 发布窗口" : "待配网：用涂鸦App加设备";
+        oncall_ui_home(sg_fb, "09:41", "12-23 周三", node, sg_lamps,
                        (int)(sizeof(sg_lamps) / sizeof(sg_lamps[0])));
-        break;
+    } break;
     }
 }
 
-/* 日志走明文：tkl_log_output 是 TuyaOS 的二进制编码，串口里读不出内容，
- * 排查授权码 / 联网 / AI 事件时完全看不到东西。改成直接写 UART0。 */
-static void app_uart_puts(const char *s)
+/* ---------------- 按键 ---------------- */
+
+static void button_cb(char *name, TDL_BUTTON_TOUCH_EVENT_E event, void *argc)
 {
-    if (s == NULL) {
+    (void)argc;
+
+    if (name == NULL) {
         return;
     }
-    tal_uart_write(TUYA_UART_NUM_0, (const uint8_t *)s, strlen(s));
+
+    /* 语音进行中不响应翻页，避免把正在显示的识别结果顶掉 */
+    if (sg_voice != VOICE_IDLE) {
+        return;
+    }
+
+    /* 本地降级模式：确认键（名字已由 Kconfig 改成 ai_chat_button）当「按住说话」用 */
+    if (strcmp(name, "ai_chat_button") == 0) {
+        if (event == TDL_BUTTON_PRESS_DOWN) {
+            sg_listening = 1;
+            sg_answer_at = 0;
+            sg_answer_no = (sg_answer_no + 1) % 2;
+            sg_dirty     = 1;
+        } else if (event == TDL_BUTTON_PRESS_SINGLE_CLICK && sg_listening) {
+            sg_answer_at = now_ms() + 1500;
+        }
+        return;
+    }
+
+    /* 上下键：常驻页与告警页之间翻 */
+    if (event == TDL_BUTTON_PRESS_DOWN &&
+        (strcmp(name, "button2") == 0 || strcmp(name, "button3") == 0)) {
+        sg_listening = 0;
+        sg_answer_at = 0;
+        sg_back_at   = 0;
+        sg_home_at   = 0;
+        sg_reply[0]  = '\0';
+        sg_heard[0]  = '\0';
+        sg_page      = (sg_page == PAGE_HOME) ? PAGE_ALERT : PAGE_HOME;
+        sg_dirty     = 1;
+    }
 }
 
-static void app_log_output(const char *str)
+/* ---------------- UI 线程 ---------------- */
+
+static void ui_task(void *arg)
 {
-    app_uart_puts(str);
+    (void)arg;
+
+    for (;;) {
+        /* 本地降级模式：松手 1.5 秒后翻答案页 */
+        if (sg_listening && sg_answer_at != 0 && (int32_t)(now_ms() - sg_answer_at) >= 0) {
+            sg_answer_at = 0;
+            sg_listening = 0;
+            sg_page      = PAGE_ANSWER;
+            sg_back_at   = now_ms() + 8000;
+            sg_dirty     = 1;
+        }
+
+        /* 答案页停留超时回常驻页 */
+        if (sg_page == PAGE_ANSWER && sg_back_at != 0 && (int32_t)(now_ms() - sg_back_at) >= 0) {
+            sg_back_at = 0;
+            sg_page    = PAGE_HOME;
+            sg_dirty   = 1;
+        }
+
+        /* 语音答完停留超时：清掉文字回首页，不用按任何键 */
+        if (sg_home_at != 0 && (int32_t)(now_ms() - sg_home_at) >= 0) {
+            sg_home_at  = 0;
+            sg_reply[0] = '\0';
+            sg_heard[0] = '\0';
+            sg_dirty    = 1;
+        }
+
+        if (sg_dirty) {
+            sg_dirty = 0;
+            draw_current_page();
+            if (sg_disp != NULL) {
+                flush_frame(sg_disp);
+            }
+        }
+
+        tal_system_sleep(50);
+    }
 }
 
-static void user_main(void)
+/* ---------------- 本地降级模式 ---------------- */
+
+/* 没读到授权码时，自己把确认键开成普通按键，至少演示页还能翻。
+ * 授权成功时这个键由 ai_chat 内部接管，这里绝不能重复创建。 */
+static void open_local_buttons(void)
 {
-    tal_log_init(TAL_LOG_LEVEL_DEBUG, 1024, (TAL_LOG_OUTPUT_CB)app_log_output);
-
-    /* 顺序照官方 tuya_t5_pocket_ai：kv 必须最先，authorize 读的是 kv 里的分区；
-     * 之前跳过 kv 直接 authorize_init，设备进了无限重启循环。 */
-    tal_kv_init(&(tal_kv_cfg_t){
-        .seed = "vmlkasdh93dlvlcy",
-        .key  = "dflfuap134ddlduq",
-    });
-    tal_sw_timer_init();
-    tal_workq_init();
-    tal_time_service_init();
-
-    /* 裸写一段，确认串口能不能把应用日志送出来 */
-    app_uart_puts("\r\n[oncall] boot\r\n");
-
-    /* 板级自己知道屏和按键接在哪几根脚上，这里不用点名任何引脚 */
-    board_register_hardware();
-
-    /* 探这块定制板出厂有没有烧 TuyaOpen 授权码：读到 UUID 才能连涂鸦云，
-     * 语音问答也才有得做。 */
-    tuya_authorize_init();
-    tuya_iot_license_t license = {0};
-    OPERATE_RET        lrt     = tuya_authorize_read(&license);
-
-    char msg[160];
-    snprintf(msg, sizeof(msg), "[oncall] auth rt=%d uuid=%s\r\n", lrt,
-             (lrt == OPRT_OK && license.uuid != NULL) ? license.uuid : "(none)");
-    app_uart_puts(msg);
-
-    TDL_DISP_HANDLE_T disp = tdl_disp_find_dev(sg_disp_name);
-    if (disp == NULL) {
-        PR_ERR("display device [%s] not registered", sg_disp_name);
-        return;
-    }
-
-    OPERATE_RET rt = tdl_disp_dev_open(disp);
-    if (rt != OPRT_OK) {
-        PR_ERR("open display failed, rt=%d", rt);
-        return;
-    }
-
-    /* 授权结果直接上屏停 5 秒：串口被协处理器占着，看不到应用日志，
-     * 屏幕是唯一能确认「这块板能不能连涂鸦云」的通道。 */
-    if (lrt == OPRT_OK && license.uuid != NULL) {
-        oncall_ui_boot(sg_fb, "已授权", "可连涂鸦云", license.uuid);
-    } else {
-        char rt_line[48];
-        snprintf(rt_line, sizeof(rt_line), "读取返回 %d", (int)lrt);
-        oncall_ui_boot(sg_fb, "未授权", "只有本地功能", rt_line);
-    }
-    flush_frame(disp);
-    tal_system_sleep(5000);
-
-    TDL_DISP_DEV_INFO_T info = {0};
-    tdl_disp_dev_get_info(disp, &info);
-    PR_NOTICE("display ready: %ux%u fmt=%d", info.width, info.height, info.fmt);
-
-    /* 三个键：短按 + 单击。单击用于 ENTER 的「松手」判定 */
     TDL_BUTTON_CFG_T btn_cfg     = {.long_start_valid_time     = 3000,
                                     .long_keep_timer           = 1000,
                                     .button_debounce_time      = 50,
                                     .button_repeat_valid_count = 2,
                                     .button_repeat_valid_time  = 0};
-    const char      *btn_names[] = {"button1", "button2", "button3"};
+    const char      *btn_names[] = {"ai_chat_button", "button2", "button3"};
 
     for (unsigned i = 0; i < sizeof(btn_names) / sizeof(btn_names[0]); i++) {
         TDL_BUTTON_HANDLE hdl = NULL;
@@ -233,35 +417,157 @@ static void user_main(void)
         tdl_button_event_register(hdl, TDL_BUTTON_PRESS_SINGLE_CLICK, button_cb);
         PR_NOTICE("button [%s] ready", btn_names[i]);
     }
+}
 
-    /* 主循环：状态变了才重画，屏本身不闪 */
-    while (1) {
-        /* 松手后延时翻答案 */
-        if (sg_listening && sg_answer_at != 0 && (int32_t)(now_ms() - sg_answer_at) >= 0) {
-            sg_answer_at = 0;
-            sg_listening = 0;
-            sg_page      = PAGE_ANSWER;
-            sg_back_at   = now_ms() + 8000; /* 答案看够了自己回常驻页 */
-            sg_dirty     = 1;
-        }
+/* 授权成功时只接管上下键；确认键留给 ai_chat */
+static void open_page_buttons(void)
+{
+    TDL_BUTTON_CFG_T btn_cfg     = {.long_start_valid_time     = 3000,
+                                    .long_keep_timer           = 1000,
+                                    .button_debounce_time      = 50,
+                                    .button_repeat_valid_count = 2,
+                                    .button_repeat_valid_time  = 0};
+    const char      *btn_names[] = {"button2", "button3"};
 
-        /* 答案页停留超时：回常驻页，不用手动按键 */
-        if (sg_page == PAGE_ANSWER && sg_back_at != 0 &&
-            (int32_t)(now_ms() - sg_back_at) >= 0) {
-            sg_back_at = 0;
-            sg_page    = PAGE_HOME;
-            sg_dirty   = 1;
+    for (unsigned i = 0; i < sizeof(btn_names) / sizeof(btn_names[0]); i++) {
+        TDL_BUTTON_HANDLE hdl = NULL;
+        if (tdl_button_create((char *)btn_names[i], &btn_cfg, &hdl) != OPRT_OK) {
+            PR_ERR("button [%s] create failed", btn_names[i]);
+            continue;
         }
-        if (sg_dirty) {
-            sg_dirty = 0;
-            draw_current_page();
-            rt = flush_frame(disp);
-            if (rt != OPRT_OK) {
-                PR_ERR("flush failed, rt=%d", rt);
-            }
-        }
+        tdl_button_event_register(hdl, TDL_BUTTON_PRESS_DOWN, button_cb);
+        PR_NOTICE("button [%s] ready", btn_names[i]);
+    }
+}
 
-        tal_system_sleep(50);
+/**
+ * @brief 应用主逻辑
+ *
+ * 初始化顺序严格照官方 tuya_t5_pocket_ai：kv 必须最先（authorize 读的是
+ * kv 里的分区），跳过 kv 直接 authorize_init 会让设备进无限重启。
+ */
+static void user_main(void)
+{
+    cJSON_InitHooks(&(cJSON_Hooks){.malloc_fn = tal_malloc, .free_fn = tal_free});
+
+    tal_log_init(TAL_LOG_LEVEL_DEBUG, 1024, (TAL_LOG_OUTPUT_CB)tkl_log_output);
+
+    tal_kv_init(&(tal_kv_cfg_t){
+        .seed = "vmlkasdh93dlvlcy",
+        .key  = "dflfuap134ddlduq",
+    });
+    tal_sw_timer_init();
+    tal_workq_init();
+    tal_time_service_init();
+    tal_cli_init();
+
+    board_register_hardware();
+
+    /* 读板子出厂烧的授权码：读到 UUID 才能连涂鸦云，语音问答才有得做 */
+    tuya_authorize_init();
+    OPERATE_RET lrt = tuya_authorize_read(&sg_license);
+    int         authorized = (lrt == OPRT_OK && sg_license.uuid != NULL);
+
+    /* 屏：串口被协处理器占着看不到应用日志，屏幕是唯一能确认状态的通道 */
+    sg_disp = tdl_disp_find_dev(sg_disp_name);
+    if (sg_disp == NULL) {
+        PR_ERR("display device [%s] not registered", sg_disp_name);
+        return;
+    }
+    if (tdl_disp_dev_open(sg_disp) != OPRT_OK) {
+        PR_ERR("open display failed");
+        sg_disp = NULL;
+        return;
+    }
+
+    if (authorized) {
+        oncall_ui_boot(sg_fb, "已授权", "正在连涂鸦云", sg_license.uuid);
+    } else {
+        char rt_line[48];
+        snprintf(rt_line, sizeof(rt_line), "读取返回 %d", (int)lrt);
+        oncall_ui_boot(sg_fb, "未授权", "只有本地演示", rt_line);
+    }
+    flush_frame(sg_disp);
+    tal_system_sleep(3000);
+
+    /* UI 线程先起来：之后所有绘制都在它里面做 */
+    static THREAD_HANDLE ui_hdl = NULL;
+    THREAD_CFG_T         thrd   = {0};
+    thrd.stackDepth             = 1024 * 6;
+    thrd.priority               = THREAD_PRIO_2;
+    thrd.thrdname               = "oncall_ui";
+    if (tal_thread_create_and_start(&ui_hdl, NULL, NULL, ui_task, NULL, &thrd) != OPRT_OK) {
+        PR_ERR("ui thread create failed");
+        return;
+    }
+
+    if (!authorized) {
+        /* 没有授权码：纯本地，按键本地演示 */
+        open_local_buttons();
+        for (;;) {
+            tal_system_sleep(1000);
+        }
+    }
+
+    /* ---- 走到这里说明有授权码，开始连云 ---- */
+    int ret = tuya_iot_init(&sg_client, &(const tuya_iot_config_t){
+                                               .software_ver  = "1.0.0",
+                                               .productkey    = ONCALL_PRODUCT_ID,
+                                               .uuid          = sg_license.uuid,
+                                               .authkey       = sg_license.authkey,
+                                               .event_handler = iot_evt_cb,
+                                               .network_check = iot_net_check,
+                                           });
+    if (ret != OPRT_OK) {
+        PR_ERR("tuya_iot_init failed, rt=%d", ret);
+        oncall_ui_boot(sg_fb, "云初始化失败", "退回本地模式", NULL);
+        flush_frame(sg_disp);
+        open_local_buttons();
+        for (;;) {
+            tal_system_sleep(1000);
+        }
+    }
+
+#if defined(ENABLE_LIBLWIP) && (ENABLE_LIBLWIP == 1)
+    TUYA_LwIP_Init();
+#endif
+
+    netmgr_type_e type = 0;
+#if defined(ENABLE_WIFI) && (ENABLE_WIFI == 1)
+    type |= NETCONN_WIFI;
+#endif
+    netmgr_init(type);
+
+#if defined(ENABLE_WIFI) && (ENABLE_WIFI == 1)
+    /* 蓝牙 + 热点双通道配网：手机上用涂鸦 App 加设备即可，不用在代码里写死 WiFi */
+    netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_NETCFG, &(netcfg_args_t){.type = NETCFG_TUYA_BLE | NETCFG_TUYA_WIFI_AP});
+#endif
+
+#if defined(ENABLE_AI_COMPONENTS) && (ENABLE_AI_COMPONENTS == 1)
+    /* 按住说话模式：长按 400ms 开始录音，松手上行，云端识别 + 回答 + 朗读 */
+    AI_CHAT_MODE_CFG_T ai_cfg = {
+        .default_mode = AI_CHAT_MODE_HOLD,
+        .default_vol  = 70,
+        .evt_cb       = ai_evt_cb,
+    };
+    if (ai_chat_init(&ai_cfg) == OPRT_OK) {
+        sg_ai_ready = 1;
+        PR_NOTICE("ai chat ready");
+    } else {
+        PR_ERR("ai_chat_init failed");
+    }
+#endif
+
+    tuya_iot_start(&sg_client);
+
+    tkl_wifi_set_lp_mode(0, 0);
+
+    open_page_buttons();
+
+    /* 云主循环：yield 会阻塞（空闲 sleep 500ms、联网后阻塞在网络 poll），
+     * 所以屏刷新不能放这里，已经在 ui 线程里跑 */
+    for (;;) {
+        tuya_iot_yield(&sg_client);
     }
 }
 

@@ -48,4 +48,8 @@ void oncall_ui_answer(uint8_t *fb, const char *question, const char *value, int 
 /* 听中页：按下说话时的即时反馈，避免按了没反应 */
 void oncall_ui_listen(uint8_t *fb);
 
+/* 语音页：顶部一行是「听你说出来的字」，下面大段是回答。
+ * heard 为空时顶部留白；reply 为空时中间显示「正在想…」。 */
+void oncall_ui_voice(uint8_t *fb, const char *heard, const char *reply);
+
 #endif /* ONCALL_UI_H */

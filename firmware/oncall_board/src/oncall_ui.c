@@ -13,6 +13,8 @@
 #include "oncall_ui.h"
 
 #include <stddef.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "font.h"
 #include "ui_frame.h"
@@ -230,5 +232,94 @@ void oncall_ui_listen(uint8_t *fb)
     int              x      = UI_W / 2 - 32;
     for (int i = 0; i < 4; i++) {
         ui_fill_rect(fb, x + i * 18, 236 - bars[i], 10, bars[i], 0);
+    }
+}
+
+/* ---------------- 语音页 ---------------- */
+
+/* UTF-8 逐个取字符：云端回来的中文是 3 字节，不能按字节切 */
+static int utf8_next(const char *p, uint32_t *cp)
+{
+    unsigned char c = (unsigned char)*p;
+    int           n;
+    uint32_t      v;
+
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    }
+    if ((c & 0xE0) == 0xC0) {
+        n = 2;
+        v = c & 0x1F;
+    } else if ((c & 0xF0) == 0xE0) {
+        n = 3;
+        v = c & 0x0F;
+    } else if ((c & 0xF8) == 0xF0) {
+        n = 4;
+        v = c & 0x07;
+    } else {
+        *cp = c;
+        return 1;
+    }
+
+    for (int i = 1; i < n; i++) {
+        v = (v << 6) | ((unsigned char)p[i] & 0x3F);
+    }
+    *cp = v;
+    return n;
+}
+
+/* 按字宽折行，最多 max_lines 行；中文 24px、西文半格，靠 font_advance 给出 */
+static void draw_wrapped(uint8_t *fb, const char *s, int x, int y, int max_w, int max_lines)
+{
+    const int   line_h = 40;
+    const char *p      = s;
+    int         cx     = x;
+    int         line   = 1;
+
+    while (*p != '\0' && line <= max_lines) {
+        uint32_t cp = 0;
+        int      n  = utf8_next(p, &cp);
+        int      w  = font_advance(cp, FONT_M);
+
+        if (cx + w > x + max_w) {
+            cx = x;
+            y += line_h;
+            line++;
+            if (line > max_lines) {
+                break;
+            }
+        }
+
+        char one[8];
+        memcpy(one, p, n);
+        one[n] = '\0';
+        font_draw(fb, one, cx, y, FONT_M, 1);
+
+        cx += w;
+        p += n;
+    }
+}
+
+void oncall_ui_voice(uint8_t *fb, const char *heard, const char *reply)
+{
+    ui_clear(fb, 1);
+
+    /* 顶部一行小字是识别结果：让用户确认「我说的话它听对了没有」 */
+    if (heard != NULL && heard[0] != '\0') {
+        char head[80];
+        snprintf(head, sizeof(head), "你说：%s", heard);
+        font_draw(fb, head, MARGIN_X, 10, FONT_S, 1);
+    }
+
+    ui_hline(fb, MARGIN_X, 32, RIGHT_X - MARGIN_X, 1);
+
+    if (reply != NULL && reply[0] != '\0') {
+        draw_wrapped(fb, reply, MARGIN_X, 46, RIGHT_X - MARGIN_X, 5);
+    } else {
+        /* 还没收到回答：给一个明确的过程反馈 */
+        const char *wait = "正在想…";
+        int         ww   = font_text_width(wait, FONT_M);
+        font_draw(fb, wait, (UI_W - ww) / 2, 140, FONT_M, 1);
     }
 }
