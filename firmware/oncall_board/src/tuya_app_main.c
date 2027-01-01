@@ -26,6 +26,7 @@
 #include "tal_cli.h"
 #include "tdl_button_manage.h"
 #include "tdl_display_manage.h"
+#include "tdl_power_manage.h"
 #include "tkl_output.h"
 #include "tkl_wifi.h"
 #include "tuya_authorize.h"
@@ -103,9 +104,46 @@ static char sg_reply[320];  /* 累积的机器回答 */
 static tuya_iot_client_t  sg_client;
 static tuya_iot_license_t sg_license;
 
+/* 电池：板级已注册 power 设备（ADC_BAT 走 P25，分压 4.005，IP2332 充电脚），
+ * 这里只负责定时读出来画到屏上。读完不立刻刷，等 ui 线程下一轮统一刷。 */
+static TDL_POWER_HANDLE sg_pwr      = NULL;
+static volatile int     sg_batt_pct = -1;  /* -1 表示还没读成功 */
+static volatile int     sg_charging = 0;
+
 static uint32_t now_ms(void)
 {
     return (uint32_t)tal_system_get_millisecond();
+}
+
+/* 读一次电量与充电状态。失败就保持上一次的值，不把 -1 画到屏上。 */
+static void update_battery(void)
+{
+    if (sg_pwr == NULL) {
+        return;
+    }
+
+    uint8_t pct = 0;
+    if (tdl_power_battery_get_percent(sg_pwr, &pct) == OPRT_OK) {
+        sg_batt_pct = pct;
+    }
+
+    TDL_CHG_STATE_E st = TDL_CHG_DISCHARGE;
+    if (tdl_power_charger_get_state(sg_pwr, &st) == OPRT_OK) {
+        sg_charging = (st != TDL_CHG_DISCHARGE);
+    }
+}
+
+/* 右上角那行小字：日期 + 电量。充电时前面加个「充」字，
+ * 16 个中文标点补进字表后这里也能正常显示「%」。 */
+static void build_date_line(char *out, int n)
+{
+    if (sg_batt_pct < 0) {
+        snprintf(out, n, "12-23 周三");
+    } else if (sg_charging) {
+        snprintf(out, n, "12-23 周三 充%d%%", sg_batt_pct);
+    } else {
+        snprintf(out, n, "12-23 周三 %d%%", sg_batt_pct);
+    }
 }
 
 /* ---------------- 语音事件 ---------------- */
@@ -303,7 +341,9 @@ static void draw_current_page(void)
     default: {
         /* 没联网时第二行直接给配网指引：否则用户按了说话没反应，不知道为什么 */
         const char *node = sg_net_up ? "今日 14:00 发布窗口" : "待配网：用涂鸦App加设备";
-        oncall_ui_home(sg_fb, "09:41", "12-23 周三", node, sg_lamps,
+        char        date_line[40];
+        build_date_line(date_line, sizeof(date_line));
+        oncall_ui_home(sg_fb, "09:41", date_line, node, sg_lamps,
                        (int)(sizeof(sg_lamps) / sizeof(sg_lamps[0])));
     } break;
     }
@@ -357,7 +397,16 @@ static void ui_task(void *arg)
 {
     (void)arg;
 
+    /* 电量每 30 秒刷一次：墨水屏整屏刷一次一两秒，没必要更密 */
+    uint32_t batt_next = 0;
+
     for (;;) {
+        if ((int32_t)(now_ms() - batt_next) >= 0) {
+            batt_next = now_ms() + 30000;
+            update_battery();
+            sg_dirty = 1;
+        }
+
         /* 本地降级模式：松手 1.5 秒后翻答案页 */
         if (sg_listening && sg_answer_at != 0 && (int32_t)(now_ms() - sg_answer_at) >= 0) {
             sg_answer_at = 0;
@@ -462,6 +511,12 @@ static void user_main(void)
     tal_cli_init();
 
     board_register_hardware();
+
+    /* 板级注册完才有 power 设备，这里拿到句柄才能在屏上画电量 */
+    sg_pwr = tdl_power_find(POWER_NAME);
+    if (sg_pwr == NULL) {
+        PR_WARN("power device not found, battery will not show");
+    }
 
     /* 读板子出厂烧的授权码：读到 UUID 才能连涂鸦云，语音问答才有得做 */
     tuya_authorize_init();
