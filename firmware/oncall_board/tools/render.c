@@ -77,6 +77,14 @@ int main(void)
     oncall_ui_listen(fb);
     dump_pbm("/tmp/ui_listen.pbm");
 
+    /* 语音页两种状态：识别出了原话但还没回答 / 回答已经流回来 */
+    oncall_ui_voice(fb, "帮我看看磁盘还剩多少", NULL);
+    dump_pbm("/tmp/ui_voice_think.pbm");
+
+    oncall_ui_voice(fb, "帮我看看磁盘还剩多少",
+                    "磁盘还剩 12%，按现在的增速大概能再撑 6 天。建议先把备份任务的临时目录清一清。");
+    dump_pbm("/tmp/ui_voice_reply.pbm");
+
     printf("done\n");
     return 0;
 }

@@ -51,7 +51,11 @@ FONT_CANDIDATES = [
 
 
 def level1_chars():
-    """GB2312 一级汉字（区 16-55，0xB0A1-0xD7F9），3755 个常用字。"""
+    """GB2312 一级汉字（区 16-55，0xB0A1-0xD7F9），3755 个常用字。
+
+    另外补上中文标点。云端 ASR/NLG 返回的是自然句子，逗号、句号、冒号
+    出现频率极高；字表里没有它们时，屏上会整片渲染成空方框（豆腐块）。
+    """
     chars = []
     for hi in range(0xB0, 0xD8):
         for lo in range(0xA1, 0xFF):
@@ -59,6 +63,7 @@ def level1_chars():
                 chars.append(bytes([hi, lo]).decode("gb2312"))
             except UnicodeDecodeError:
                 continue
+    chars.extend("，。！？：；、（）《》“”‘’…—·")
     return chars
 
 
