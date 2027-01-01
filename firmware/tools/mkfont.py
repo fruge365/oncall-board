@@ -85,7 +85,12 @@ def render(ch, size, font):
     百分号只剩左半就是这个原因。所以先按字形实际宽度画满，再横向压到
     目标宽度，宁可瘦一点也不缺笔画。
     """
-    target_w = size // 2 if ord(ch) < 0x80 else size
+    # 百分号在 24px 档压到半格只剩一道细竖线，屏上看着就像右半边被裁了。
+    # 它本身是个宽字形的数形符号，单独给整格宽度，宁可占地方也要认得出。
+    if ord(ch) == 0x25:
+        target_w = size
+    else:
+        target_w = size // 2 if ord(ch) < 0x80 else size
 
     bbox = font.getbbox(ch, anchor="ls")
     need_w = max(target_w, bbox[2] + 2, 1)

@@ -101,7 +101,8 @@ int font_advance(uint32_t codepoint, uint8_t font)
 {
     int             scale = 1;
     const fontset_t *fs   = font_pick(font, &scale);
-    int             w     = (codepoint < 0x80) ? fs->px / 2 : fs->px;
+    /* 百分号在字模里按整格存（半格会挤成一道细线），步进必须跟着给整格 */
+    int             w     = (codepoint < 0x80 && codepoint != '%') ? fs->px / 2 : fs->px;
     return w * scale;
 }
 
@@ -165,7 +166,7 @@ void font_draw(uint8_t *fb, const char *text, int x, int y, uint8_t font, int bl
         {
             /* 字模存储宽度：中文全格(px)，西文半格(px/2)。
              * stride 必须按字模真实列数算，不能按屏幕推进宽度算。 */
-            int            gn     = (g->cp < 0x80) ? (fs->px / 2) : fs->px;
+            int            gn     = (g->cp < 0x80 && g->cp != '%') ? (fs->px / 2) : fs->px;
             int            stride = (gn + 7) / 8;
             const uint8_t *bits   = &fs->pool[g->off];
 

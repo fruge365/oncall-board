@@ -61,7 +61,7 @@ static uint8_t sg_fb[UI_FRAME_BYTES];
 typedef enum {
     PAGE_HOME = 0,
     PAGE_ALERT = 1,
-    PAGE_ANSWER = 2,
+    PAGE_STATUS = 2, /* 状态明细：内容直接来自灯位当前值，不是另一份演示数据 */
 } page_t;
 
 /* 语音状态：0 空闲 / 1 在听 / 2 思考 / 3 说话 */
@@ -89,10 +89,27 @@ static oncall_lamp_t sg_lamps[] = {
 #define ONCALL_HOST_IP   "43.142.252.233"
 #define ONCALL_HOST_PORT 8081
 
-/* 本地降级模式的演示答案 */
-static const char *const sg_ans_a1[]  = {"备份正常", "镜像滞后 1 项", "磁盘 12%"};
-static const char *const sg_ans_a2[]  = {"约 6 天", " 按当前增速", NULL};
-static volatile int      sg_answer_no = -1;
+static int count_abnormal(void)
+{
+    int c = 0;
+    for (int i = 0; i < 4; i++) {
+        if (sg_lamps[i].sym == ONCALL_SYM_DOWN) {
+            c++;
+        }
+    }
+    return c;
+}
+
+static int count_unknown(void)
+{
+    int c = 0;
+    for (int i = 0; i < 4; i++) {
+        if (sg_lamps[i].sym == ONCALL_SYM_UNKNOWN) {
+            c++;
+        }
+    }
+    return c;
+}
 
 static TDL_DISP_HANDLE_T sg_disp = NULL;
 
@@ -407,17 +424,39 @@ static void draw_current_page(void)
     }
 
     switch (sg_page) {
-    case PAGE_ALERT:
-        oncall_ui_alert(sg_fb, "云主机 失联", "14:02 起 连续三次采集失败", "按确认键静音两小时");
-        break;
-
-    case PAGE_ANSWER:
-        if (sg_answer_no == 0) {
-            oncall_ui_answer(sg_fb, "现在什么情况", NULL, -1, sg_ans_a1, 3);
-        } else {
-            oncall_ui_answer(sg_fb, "磁盘还剩多少", "12%", 12, sg_ans_a2, 2);
+    case PAGE_ALERT: {
+        const char *bad = NULL;
+        for (int i = 0; i < 4; i++) {
+            if (sg_lamps[i].sym == ONCALL_SYM_DOWN) {
+                bad = sg_lamps[i].name;
+                break;
+            }
         }
-        break;
+
+        if (bad != NULL) {
+            char title[40];
+            snprintf(title, sizeof(title), "%s 失联", bad);
+            oncall_ui_alert(sg_fb, title, "刚刚探测失败，正在重试", "按上下键返回");
+        } else {
+            oncall_ui_alert(sg_fb, "暂无异常", "四项指标都在阈值内", "按上下键返回");
+        }
+    } break;
+
+    case PAGE_STATUS: {
+        char q[40];
+        int  bad = count_abnormal();
+        int  unk = count_unknown();
+
+        if (bad > 0) {
+            snprintf(q, sizeof(q), "系统状态 · %d 项异常", bad);
+        } else if (unk > 0) {
+            snprintf(q, sizeof(q), "系统状态 · %d 项未采集", unk);
+        } else {
+            snprintf(q, sizeof(q), "系统状态 · 全部正常");
+        }
+
+        oncall_ui_status(sg_fb, q, sg_lamps, 4);
+    } break;
 
     case PAGE_HOME:
     default: {
@@ -459,12 +498,18 @@ static void button_cb(char *name, TDL_BUTTON_TOUCH_EVENT_E event, void *argc)
         return;
     }
 
-    /* 本地降级模式：确认键（名字已由 Kconfig 改成 ai_chat_button）当「按住说话」用 */
+    /* 确认键的两种归属：
+     * - AI 已就绪：这个键由 ai_chat 内部创建的「ai_chat_button」独占，
+     *   我们这边一律不碰。否则本地降级那套会在长按说话的同一瞬间
+     *   把屏翻到状态页，正在显示的识别结果就被顶掉了。
+     * - 没有 AI（未授权/降级）：自己当「按住说话」用，松手 1.5 秒后翻状态页。 */
     if (strcmp(name, "ai_chat_button") == 0) {
+        if (sg_ai_ready) {
+            return;
+        }
         if (event == TDL_BUTTON_PRESS_DOWN) {
             sg_listening = 1;
             sg_answer_at = 0;
-            sg_answer_no = (sg_answer_no + 1) % 2;
             sg_dirty     = 1;
         } else if (event == TDL_BUTTON_PRESS_SINGLE_CLICK && sg_listening) {
             sg_answer_at = now_ms() + 1500;
@@ -481,8 +526,15 @@ static void button_cb(char *name, TDL_BUTTON_TOUCH_EVENT_E event, void *argc)
         sg_home_at   = 0;
         sg_reply[0]  = '\0';
         sg_heard[0]  = '\0';
-        sg_page      = (sg_page == PAGE_HOME) ? PAGE_ALERT : PAGE_HOME;
-        sg_dirty     = 1;
+        if (sg_page != PAGE_HOME) {
+            sg_page = PAGE_HOME;
+        } else if (strcmp(name, "button2") == 0 && count_abnormal() > 0) {
+            sg_page = PAGE_ALERT;
+        } else {
+            sg_page    = PAGE_STATUS;
+            sg_back_at = now_ms() + 20000; /* 明细页看够了自己回去，别把人困住 */
+        }
+        sg_dirty = 1;
     }
 }
 
@@ -533,13 +585,13 @@ static void ui_task(void *arg)
         if (sg_listening && sg_answer_at != 0 && (int32_t)(now_ms() - sg_answer_at) >= 0) {
             sg_answer_at = 0;
             sg_listening = 0;
-            sg_page      = PAGE_ANSWER;
+            sg_page      = PAGE_STATUS;
             sg_back_at   = now_ms() + 8000;
             sg_dirty     = 1;
         }
 
         /* 答案页停留超时回常驻页 */
-        if (sg_page == PAGE_ANSWER && sg_back_at != 0 && (int32_t)(now_ms() - sg_back_at) >= 0) {
+        if (sg_page != PAGE_HOME && sg_back_at != 0 && (int32_t)(now_ms() - sg_back_at) >= 0) {
             sg_back_at = 0;
             sg_page    = PAGE_HOME;
             sg_dirty   = 1;

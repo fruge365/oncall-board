@@ -65,4 +65,8 @@ void oncall_ui_listen(uint8_t *fb);
  * heard 为空时顶部留白；reply 为空时中间显示「正在想…」。 */
 void oncall_ui_voice(uint8_t *fb, const char *heard, const char *reply);
 
+/* 状态明细页：和首页灯位区同一套版式（符号 + 名称 + 右对齐值），
+ * 只是多了顶部一行标题，看起来是同一个产品而不是两个页面 */
+void oncall_ui_status(uint8_t *fb, const char *title, const oncall_lamp_t *lamps, int count);
+
 #endif /* ONCALL_UI_H */

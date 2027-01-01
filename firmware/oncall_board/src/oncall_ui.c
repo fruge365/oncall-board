@@ -62,26 +62,37 @@ static void draw_battery(uint8_t *fb, int x, int y, int pct, int charging)
 {
     const int w = 30;
     const int h = 15;
+    int       fill = 0;
 
     ui_rect(fb, x, y, w, h, 1);
     ui_fill_rect(fb, x + w, y + 4, 2, 5, 1); /* 正极小凸起 */
 
-    if (pct < 0) {
-        return;
-    }
-    if (pct > 100) {
-        pct = 100;
-    }
-    if (pct > 0) {
-        ui_fill_rect(fb, x + 2, y + 2, (w - 4) * pct / 100, h - 4, 1);
+    if (pct >= 0) {
+        if (pct > 100) {
+            pct = 100;
+        }
+        if (pct > 0) {
+            fill = (w - 4) * pct / 100;
+            /* 8% 时按比例只有 2px，屏上就是一条看不清的细线，看着像图标坏了。
+             * 给个最小值，宁可略超也不让人以为没画出来。 */
+            if (fill < 4) {
+                fill = 4;
+            }
+        }
+        if (fill > 0) {
+            ui_fill_rect(fb, x + 2, y + 2, fill, h - 4, 1);
+        }
     }
 
-    /* 充电时在图标里压一条白斜线：单色屏上比另起一个「充」字省地方 */
+    /* 充电中：电池框内靠右压一条竖线。
+     * 竖线必须自己判断能不能看见——填充够宽时它是挖白线（踩在黑块上），
+     * 电量很低时填充不到这儿，就画黑线（踩在白底上）。
+     * 早先用固定白色斜线，满电时被黑填充吃掉、低电时落在白底上，
+     * 两头都看不见，等于没有充电指示。 */
     if (charging) {
-        for (int i = 0; i < 9; i++) {
-            ui_pixel(fb, x + 14 - i, y + 2 + i, 0);
-            ui_pixel(fb, x + 15 - i, y + 2 + i, 0);
-        }
+        int bx  = x + w - 6;
+        int ink = (fill < (w - 8)) ? 1 : 0;
+        ui_fill_rect(fb, bx, y + 2, 2, h - 4, ink);
     }
 }
 
@@ -223,14 +234,17 @@ void oncall_ui_answer(uint8_t *fb, const char *question, const char *value, int 
 
     /* 有占用条时内容区收窄，把条留给底部 */
     const int top    = 44;
-    const int bottom = (progress >= 0) ? 214 : 272;
-    const int n      = (line_count > 3) ? 3 : line_count;
+    const int bottom = (progress >= 0) ? 214 : 288;
+    const int n      = (line_count > 4) ? 4 : line_count;
+
+    /* 四行时行距收到 40，四行共 160，加上标题仍落在 274 的底线内 */
+    const int line_h = (n >= 4) ? 40 : 44;
 
     int block = 0;
     if (value != NULL) {
         block += 62;
     }
-    block += n * 44;
+    block += n * line_h;
 
     int y = top + ((bottom - top) - block) / 2;
     if (y < top) {
@@ -260,7 +274,7 @@ void oncall_ui_answer(uint8_t *fb, const char *question, const char *value, int 
         }
 
         font_draw(fb, body, MARGIN_X + (cont ? 24 : 0), y, FONT_M, 1);
-        y += 44;
+        y += line_h;
     }
 
     /* 占用条：黑框 + 实心填充，墨水屏上比再写一句「剩 12%」直观 */
@@ -275,6 +289,32 @@ void oncall_ui_answer(uint8_t *fb, const char *question, const char *value, int 
         ui_rect(fb, MARGIN_X, bar_y, bar_w, bar_h, 1);
         ui_rect(fb, MARGIN_X + 1, bar_y + 1, bar_w - 2, bar_h - 2, 1);
         ui_fill_rect(fb, MARGIN_X + 2, bar_y + 2, (bar_w - 4) * progress / 100, bar_h - 4, 1);
+    }
+}
+
+void oncall_ui_status(uint8_t *fb, const char *title, const oncall_lamp_t *lamps, int count)
+{
+    ui_clear(fb, 1);
+
+    if (title != NULL) {
+        font_draw(fb, title, MARGIN_X, 10, FONT_S, 1);
+    }
+    ui_hline(fb, MARGIN_X, 34, RIGHT_X - MARGIN_X, 1);
+
+    /* 行距与首页一致（44），四行落在 90..246，上下留白也就均衡了 */
+    const int row_h = 44;
+    int       cy    = 90;
+
+    for (int i = 0; i < count && i < 4; i++) {
+        draw_symbol(fb, lamps[i].sym, MARGIN_X + 8, cy, 1);
+        font_draw(fb, lamps[i].name, MARGIN_X + 34, cy - 12, FONT_M, 1);
+
+        if (lamps[i].value != NULL) {
+            int vw = font_text_width(lamps[i].value, FONT_M);
+            font_draw(fb, lamps[i].value, RIGHT_X - vw, cy - 12, FONT_M, 1);
+        }
+
+        cy += row_h;
     }
 }
 
