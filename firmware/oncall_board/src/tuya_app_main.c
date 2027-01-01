@@ -27,6 +27,7 @@
 #include "tdl_button_manage.h"
 #include "tdl_display_manage.h"
 #include "tdl_power_manage.h"
+#include "tkl_network.h"
 #include "tkl_output.h"
 #include "tkl_wifi.h"
 #include "tuya_authorize.h"
@@ -69,15 +70,24 @@ typedef enum {
 #define VOICE_THINK 2
 #define VOICE_SPEAK 3
 
-/* 演示数据：四个灯位对应方案里要盯的四类目标。
- * 右侧按方案表 1 的口径只放「一个数字」，短语放到问答页去解释。
- * 注意：这四个值目前仍是写死的演示值，接真实采集端之前不代表设备状态。 */
-static const oncall_lamp_t sg_lamps[] = {
-    {ONCALL_SYM_OK, "代码仓库", "3"},
-    {ONCALL_SYM_WARN, "内网镜像", "2h"},
-    {ONCALL_SYM_DOWN, "云主机", "14:02"},
-    {ONCALL_SYM_UNKNOWN, "备份任务", "--"},
+/* 四个灯位对应方案里要盯的四类目标。
+ * 「云主机」这一项是真的：每 60 秒去连一次 TCP，连上才算在线。
+ * 其余三项还没接数据源，宁可显示 -- 也不编一个数字上去骗人。 */
+static char sg_v_repo[8]   = "--";
+static char sg_v_mirror[8] = "--";
+static char sg_v_host[8]   = "--";
+static char sg_v_backup[8] = "--";
+
+static oncall_lamp_t sg_lamps[] = {
+    {ONCALL_SYM_UNKNOWN, "代码仓库", sg_v_repo},
+    {ONCALL_SYM_UNKNOWN, "内网镜像", sg_v_mirror},
+    {ONCALL_SYM_UNKNOWN, "云主机", sg_v_host},
+    {ONCALL_SYM_UNKNOWN, "备份任务", sg_v_backup},
 };
+
+/* 云主机探测目标：腾讯云控制台那台，8081 是常驻服务端口 */
+#define ONCALL_HOST_IP   "43.142.252.233"
+#define ONCALL_HOST_PORT 8081
 
 /* 本地降级模式的演示答案 */
 static const char *const sg_ans_a1[]  = {"备份正常", "镜像滞后 1 项", "磁盘 12%"};
@@ -134,15 +144,78 @@ static void update_battery(void)
     if (tdl_power_charger_get_state(sg_pwr, &st) == OPRT_OK) {
         sg_charging = (st != TDL_CHG_DISCHARGE);
     }
+
+    /* 打一条日志：电量这块屏上只有图标和数字，出问题没法从界面反推，
+     * 必须有原始读数可对 */
+    PR_NOTICE("batt pct=%d chg=%d", (int)sg_batt_pct, (int)sg_charging);
 }
 
-/* 真实时间与日期：时间服务联网后会被云端校准，1970 年那种没校上的
- * 情况直接显示「未校时」，不假装自己有钟。 */
+/* ---------------- 云主机探测 ---------------- */
+
+/* 真去连一次 TCP：连得上才算在线。非阻塞 connect + select 1.5 秒超时，
+ * 比阻塞 connect 那种二十秒默认超时安全，不会把 UI 线程拖住。
+ * 没联网时不报「失联」——那是设备自己的问题，不是云主机的问题。 */
+static void probe_host(void)
+{
+    if (!sg_net_up) {
+        snprintf(sg_v_host, sizeof(sg_v_host), "--");
+        sg_lamps[2].sym = ONCALL_SYM_UNKNOWN;
+        return;
+    }
+
+    int ok = 0;
+    int fd = tkl_net_socket_create(PROTOCOL_TCP);
+
+    if (fd >= 0) {
+        tkl_net_set_block(fd, FALSE);
+
+        TUYA_ERRNO r = tkl_net_connect(fd, tkl_net_str2addr(ONCALL_HOST_IP), ONCALL_HOST_PORT);
+        if (r == 0) {
+            ok = 1;
+        } else {
+            TUYA_FD_SET_T ws;
+            tkl_net_fd_zero(&ws);
+            tkl_net_fd_set(fd, &ws);
+            if (tkl_net_select(fd + 1, NULL, &ws, NULL, 1500) > 0 &&
+                tkl_net_fd_isset(fd, &ws)) {
+                ok = 1;
+            }
+        }
+        tkl_net_close(fd);
+    }
+
+    snprintf(sg_v_host, sizeof(sg_v_host), "%s", ok ? "在线" : "失联");
+    sg_lamps[2].sym = ok ? ONCALL_SYM_OK : ONCALL_SYM_DOWN;
+
+    PR_NOTICE("probe %s:%d -> %s", ONCALL_HOST_IP, ONCALL_HOST_PORT, ok ? "up" : "down");
+    sg_dirty = 1;
+}
+
+/* 真实时间与日期。注意 tal_time_get() 走的是 gmtime，拿到的是 UTC，
+ * 直接上屏会比北京时间慢整整 8 小时——之前就是这个坑。这里按
+ * 「云端下发的时区」换算成本地时间，云端还没下发时（s_time_tz 为 0）
+ * 按东八区兜底，宁可相信设备在中国，也不要显示慢 8 小时的钟。 */
 static void build_time_strings(char *clock, int cn, char *date, int dn)
 {
+    TIME_T    t  = tal_time_get_posix();
     POSIX_TM_S tm = {0};
+    int        tz = 0;
 
-    if (tal_time_get(&tm) != OPRT_OK || tm.tm_year < 120) {
+    /* 2023-11 之前的时间戳只可能是「RTC 掉电后的 1970」，不假装有钟 */
+    if (t < (TIME_T)1700000000) {
+        snprintf(clock, cn, "--:--");
+        snprintf(date, dn, "未校时");
+        return;
+    }
+
+    if (tal_time_get_time_zone_seconds(&tz) != OPRT_OK || tz == 0) {
+        TIME_T lt = t + (TIME_T)(8 * 3600);
+        if (tal_time_gmtime_r(&lt, &tm) == NULL) {
+            snprintf(clock, cn, "--:--");
+            snprintf(date, dn, "未校时");
+            return;
+        }
+    } else if (tal_time_get_local_time_custom(t, &tm) != OPRT_OK) {
         snprintf(clock, cn, "--:--");
         snprintf(date, dn, "未校时");
         return;
@@ -427,11 +500,19 @@ static void ui_task(void *arg)
     uint32_t clock_next     = 0;
     char     last_clock[8]  = "";
 
+    /* 云主机每 60 秒探一次，上来先探一回，别等一分钟才出结果 */
+    uint32_t host_next = 0;
+
     for (;;) {
         if ((int32_t)(now_ms() - batt_next) >= 0) {
             batt_next = now_ms() + 30000;
             update_battery();
             sg_dirty = 1;
+        }
+
+        if ((int32_t)(now_ms() - host_next) >= 0) {
+            host_next = now_ms() + 60000;
+            probe_host();
         }
 
         if ((int32_t)(now_ms() - clock_next) >= 0) {
