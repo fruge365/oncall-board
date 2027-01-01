@@ -29,9 +29,22 @@ typedef struct {
     const char  *value; /* 一个数字或一句短语 */
 } oncall_lamp_t;
 
+/* 常驻页的全部输入。改成结构体是因为字段变多了：真实时间、电量、
+ * 联网状态、采集时刻都要上屏，再堆参数没人读得懂。 */
+typedef struct {
+    const char          *clock;      /* 09:41，48px 真字模 */
+    const char          *date;       /* 周五 01-01 */
+    int                  batt_pct;   /* 0..100，-1 表示没读到 */
+    int                  charging;   /* 1 表示在充电 */
+    int                  net_up;     /* 1 表示云已连 */
+    const char          *node;       /* 今日 14:00 发布窗口 */
+    const char          *updated;    /* 12:30，最近一次采集的时刻 */
+    const oncall_lamp_t *lamps;
+    int                  lamp_count;
+} oncall_home_t;
+
 /* 常驻页 */
-void oncall_ui_home(uint8_t *fb, const char *clock, const char *date, const char *node,
-                    const oncall_lamp_t *lamps, int lamp_count);
+void oncall_ui_home(uint8_t *fb, const oncall_home_t *d);
 
 /* 告警页：整屏反白，停住等人来看 */
 void oncall_ui_alert(uint8_t *fb, const char *title, const char *detail, const char *hint);

@@ -110,6 +110,9 @@ static TDL_POWER_HANDLE sg_pwr      = NULL;
 static volatile int     sg_batt_pct = -1;  /* -1 表示还没读成功 */
 static volatile int     sg_charging = 0;
 
+/* 最近一次采集数据的时刻，画在首页右下角，让「这屏数据有多新」看得见 */
+static char sg_updated[8] = "--:--";
+
 static uint32_t now_ms(void)
 {
     return (uint32_t)tal_system_get_millisecond();
@@ -133,17 +136,23 @@ static void update_battery(void)
     }
 }
 
-/* 右上角那行小字：日期 + 电量。充电时前面加个「充」字，
- * 16 个中文标点补进字表后这里也能正常显示「%」。 */
-static void build_date_line(char *out, int n)
+/* 真实时间与日期：时间服务联网后会被云端校准，1970 年那种没校上的
+ * 情况直接显示「未校时」，不假装自己有钟。 */
+static void build_time_strings(char *clock, int cn, char *date, int dn)
 {
-    if (sg_batt_pct < 0) {
-        snprintf(out, n, "12-23 周三");
-    } else if (sg_charging) {
-        snprintf(out, n, "12-23 周三 充%d%%", sg_batt_pct);
-    } else {
-        snprintf(out, n, "12-23 周三 %d%%", sg_batt_pct);
+    POSIX_TM_S tm = {0};
+
+    if (tal_time_get(&tm) != OPRT_OK || tm.tm_year < 120) {
+        snprintf(clock, cn, "--:--");
+        snprintf(date, dn, "未校时");
+        return;
     }
+
+    snprintf(clock, cn, "%02d:%02d", tm.tm_hour, tm.tm_min);
+
+    static const char *const wd[] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
+    int                     w     = (tm.tm_wday >= 0 && tm.tm_wday < 7) ? tm.tm_wday : 0;
+    snprintf(date, dn, "%s %02d-%02d", wd[w], tm.tm_mon + 1, tm.tm_mday);
 }
 
 /* ---------------- 语音事件 ---------------- */
@@ -340,11 +349,24 @@ static void draw_current_page(void)
     case PAGE_HOME:
     default: {
         /* 没联网时第二行直接给配网指引：否则用户按了说话没反应，不知道为什么 */
-        const char *node = sg_net_up ? "今日 14:00 发布窗口" : "待配网：用涂鸦App加设备";
-        char        date_line[40];
-        build_date_line(date_line, sizeof(date_line));
-        oncall_ui_home(sg_fb, "09:41", date_line, node, sg_lamps,
-                       (int)(sizeof(sg_lamps) / sizeof(sg_lamps[0])));
+        const char   *node = sg_net_up ? "今日 14:00 发布窗口" : "待配网：用涂鸦App加设备";
+        char          clock[8];
+        char          date[16];
+        oncall_home_t hd;
+
+        build_time_strings(clock, sizeof(clock), date, sizeof(date));
+
+        hd.clock      = clock;
+        hd.date       = date;
+        hd.batt_pct   = sg_batt_pct;
+        hd.charging   = sg_charging;
+        hd.net_up     = sg_net_up;
+        hd.node       = node;
+        hd.updated    = sg_updated;
+        hd.lamps      = sg_lamps;
+        hd.lamp_count = (int)(sizeof(sg_lamps) / sizeof(sg_lamps[0]));
+
+        oncall_ui_home(sg_fb, &hd);
     } break;
     }
 }
@@ -400,11 +422,30 @@ static void ui_task(void *arg)
     /* 电量每 30 秒刷一次：墨水屏整屏刷一次一两秒，没必要更密 */
     uint32_t batt_next = 0;
 
+    /* 时间每 5 秒对一次，只有分钟真的变了才重绘：
+     * 否则每 5 秒白闪一次，比不走字的钟还难看 */
+    uint32_t clock_next     = 0;
+    char     last_clock[8]  = "";
+
     for (;;) {
         if ((int32_t)(now_ms() - batt_next) >= 0) {
             batt_next = now_ms() + 30000;
             update_battery();
             sg_dirty = 1;
+        }
+
+        if ((int32_t)(now_ms() - clock_next) >= 0) {
+            clock_next = now_ms() + 5000;
+
+            char clock[8];
+            char date[16];
+            build_time_strings(clock, sizeof(clock), date, sizeof(date));
+
+            if (strcmp(clock, last_clock) != 0) {
+                snprintf(last_clock, sizeof(last_clock), "%s", clock);
+                snprintf(sg_updated, sizeof(sg_updated), "%s", clock);
+                sg_dirty = 1;
+            }
         }
 
         /* 本地降级模式：松手 1.5 秒后翻答案页 */

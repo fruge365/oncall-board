@@ -57,44 +57,108 @@ static void draw_symbol(uint8_t *fb, oncall_sym_t sym, int cx, int cy, int black
     }
 }
 
-void oncall_ui_home(uint8_t *fb, const char *clock, const char *date, const char *node,
-                    const oncall_lamp_t *lamps, int lamp_count)
+/* 电池图标：外框 + 正极凸起 + 按比例填充，比再写一个「78%」更像设备该有的样子 */
+static void draw_battery(uint8_t *fb, int x, int y, int pct, int charging)
+{
+    const int w = 30;
+    const int h = 15;
+
+    ui_rect(fb, x, y, w, h, 1);
+    ui_fill_rect(fb, x + w, y + 4, 2, 5, 1); /* 正极小凸起 */
+
+    if (pct < 0) {
+        return;
+    }
+    if (pct > 100) {
+        pct = 100;
+    }
+    if (pct > 0) {
+        ui_fill_rect(fb, x + 2, y + 2, (w - 4) * pct / 100, h - 4, 1);
+    }
+
+    /* 充电时在图标里压一条白斜线：单色屏上比另起一个「充」字省地方 */
+    if (charging) {
+        for (int i = 0; i < 9; i++) {
+            ui_pixel(fb, x + 14 - i, y + 2 + i, 0);
+            ui_pixel(fb, x + 15 - i, y + 2 + i, 0);
+        }
+    }
+}
+
+void oncall_ui_home(uint8_t *fb, const oncall_home_t *d)
 {
     ui_clear(fb, 1);
 
-    /* 3.1 左上特大字时间：全屏唯一的 48px */
-    font_draw(fb, clock, MARGIN_X - 3, 2, FONT_N, 1);
-
-    /* 右上日期：12px 小字，贴着时间右侧留白，不去抢视觉 */
-    if (date != NULL) {
-        int dw = font_text_width(date, FONT_S);
-        font_draw(fb, date, RIGHT_X - dw, 14, FONT_S, 1);
+    if (d == NULL) {
+        return;
     }
 
-    /* 3.1 今日节点：紧贴时间下方一行小字 */
-    if (node != NULL) {
-        font_draw(fb, node, MARGIN_X, 56, FONT_S, 1);
+    /* ---- 上段：时间带 ---- */
+    if (d->clock != NULL) {
+        font_draw(fb, d->clock, MARGIN_X - 3, 2, FONT_N, 1);
     }
 
-    ui_hline(fb, MARGIN_X, 76, RIGHT_X - MARGIN_X, 1);
+    /* 右上：电池 + 百分比。百分比贴着图标左边排，右边界统一到 RIGHT_X */
+    {
+        const int icon_w = 30;
+        int       icon_x = RIGHT_X - icon_w - 3; /* 给正极凸起留 2px，别被屏右边界裁掉 */
+        int       txt_y  = 8;
 
-    /* 3.2 四个灯位：符号 + 名称 + 一个数字。
-     * 不再画底栏：设备就在工位上，用法一眼就会，底部提示只是噪音。 */
-    const int row_h = 46;
-    int       cy    = 112;
-    for (int i = 0; i < lamp_count && i < 4; i++) {
-        draw_symbol(fb, lamps[i].sym, MARGIN_X + 9, cy, 1);
+        draw_battery(fb, icon_x, txt_y + 6, d->batt_pct, d->charging);
 
-        /* 名称 24px，与符号同轴 */
-        font_draw(fb, lamps[i].name, MARGIN_X + 30, cy - 12, FONT_M, 1);
+        if (d->batt_pct >= 0) {
+            char t[8];
+            snprintf(t, sizeof(t), "%d%%", d->batt_pct);
+            int tw = font_text_width(t, FONT_M);
+            font_draw(fb, t, icon_x - 10 - tw, txt_y, FONT_M, 1);
+        }
+    }
 
-        /* 右侧数字同 24px，右对齐 */
-        if (lamps[i].value != NULL) {
-            int vw = font_text_width(lamps[i].value, FONT_M);
-            font_draw(fb, lamps[i].value, RIGHT_X - vw, cy - 12, FONT_M, 1);
+    /* 第二行：左边日期，右边联网状态 */
+    if (d->date != NULL) {
+        font_draw(fb, d->date, MARGIN_X, 56, FONT_S, 1);
+    }
+    {
+        const char *net = d->net_up ? "云已连" : "未连网";
+        int         nw  = font_text_width(net, FONT_S);
+        int         nx  = RIGHT_X - nw;
+
+        if (d->net_up) {
+            ui_fill_rect(fb, nx - 8, 61, 5, 5, 1);
+        } else {
+            ui_rect(fb, nx - 8, 61, 5, 5, 1);
+        }
+        font_draw(fb, net, nx, 56, FONT_S, 1);
+    }
+
+    ui_hline(fb, MARGIN_X, 74, RIGHT_X - MARGIN_X, 1);
+
+    /* ---- 中段：四个灯位。行高压到 46，把底注的空间让出来 ---- */
+    const int row_h = 44;
+    int       cy    = 100;
+
+    for (int i = 0; i < d->lamp_count && i < 4; i++) {
+        draw_symbol(fb, d->lamps[i].sym, MARGIN_X + 8, cy, 1);
+
+        font_draw(fb, d->lamps[i].name, MARGIN_X + 34, cy - 12, FONT_M, 1);
+
+        if (d->lamps[i].value != NULL) {
+            int vw = font_text_width(d->lamps[i].value, FONT_M);
+            font_draw(fb, d->lamps[i].value, RIGHT_X - vw, cy - 12, FONT_M, 1);
         }
 
         cy += row_h;
+    }
+
+    /* ---- 下段：今日节点 + 采集时刻。这是信息，不是操作提示 ---- */
+    ui_hline(fb, MARGIN_X, 258, RIGHT_X - MARGIN_X, 1);
+
+    if (d->node != NULL) {
+        font_draw(fb, d->node, MARGIN_X, 272, FONT_S, 1);
+    }
+    if (d->updated != NULL) {
+        int uw = font_text_width(d->updated, FONT_S);
+        font_draw(fb, d->updated, RIGHT_X - uw, 272, FONT_S, 1);
     }
 }
 

@@ -62,8 +62,28 @@ int main(void)
         NULL,
     };
 
-    oncall_ui_home(fb, "09:41", "12-23 周三", "今日 14:00 发布窗口", lamps, 4);
+    oncall_home_t hd = {
+        .clock      = "09:41",
+        .date       = "周五 01-01",
+        .batt_pct   = 78,
+        .charging   = 0,
+        .net_up     = 1,
+        .node       = "今日 14:00 发布窗口",
+        .updated    = "09:41",
+        .lamps      = lamps,
+        .lamp_count = 4,
+    };
+    oncall_ui_home(fb, &hd);
     dump_pbm("/tmp/ui_home.pbm");
+
+    /* 充电 + 低电量 + 离线，用来验电池图标和状态文案 */
+    hd.batt_pct = 23;
+    hd.charging = 1;
+    hd.net_up   = 0;
+    hd.node     = "待配网：用涂鸦App加设备";
+    hd.updated  = "--:--";
+    oncall_ui_home(fb, &hd);
+    dump_pbm("/tmp/ui_home_off.pbm");
 
     oncall_ui_alert(fb, "云主机 失联", "14:02 起 连续三次采集失败", "按确认键静音两小时");
     dump_pbm("/tmp/ui_alert.pbm");
