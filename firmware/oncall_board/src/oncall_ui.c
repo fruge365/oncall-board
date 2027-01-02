@@ -318,27 +318,6 @@ void oncall_ui_status(uint8_t *fb, const char *title, const oncall_lamp_t *lamps
     }
 }
 
-void oncall_ui_listen(uint8_t *fb)
-{
-    /* 整屏反白：一眼就知道设备在收话，而且不用它发声 */
-    ui_clear(fb, 0);
-
-    const char *title = "在听";
-    int         tw    = font_text_width(title, FONT_L);
-    font_draw(fb, title, (UI_W - tw) / 2, 76, FONT_L, 0);
-
-    const char *sub = "说完请松开";
-    int         sw  = font_text_width(sub, FONT_M);
-    font_draw(fb, sub, (UI_W - sw) / 2, 148, FONT_M, 0);
-
-    /* 四根高低不齐的柱子当声波，比一排方框更像「正在采」 */
-    static const int bars[] = {10, 22, 32, 16};
-    int              x      = UI_W / 2 - 32;
-    for (int i = 0; i < 4; i++) {
-        ui_fill_rect(fb, x + i * 18, 236 - bars[i], 10, bars[i], 0);
-    }
-}
-
 /* ---------------- 语音页 ---------------- */
 
 /* UTF-8 逐个取字符：云端回来的中文是 3 字节，不能按字节切 */
@@ -374,10 +353,10 @@ static int utf8_next(const char *p, uint32_t *cp)
 }
 
 /* 按字宽折行，最多 max_lines 行；中文 24px、西文半格，靠 font_advance 给出 */
-static void draw_wrapped(uint8_t *fb, const char *s, int x, int y, int max_w, int max_lines)
+static void draw_wrapped(uint8_t *fb, const char *s, int x, int y, int max_w, int max_lines,
+                         int line_h)
 {
-    const int   line_h = 44;
-    const char *p      = s;
+    const char *p = s;
     int         cx     = x;
     int         line   = 1;
 
@@ -405,25 +384,49 @@ static void draw_wrapped(uint8_t *fb, const char *s, int x, int y, int max_w, in
     }
 }
 
-void oncall_ui_voice(uint8_t *fb, const char *heard, const char *reply)
+void oncall_ui_voice(uint8_t *fb, oncall_stage_e stage, const char *heard, const char *reply)
 {
+    /* 一个页面从头用到尾。骨架固定：
+     *   6   状态行（在听 / 在想 / 在说）
+     *   26  分隔线
+     *   32  「你说」标签
+     *   50  问题，2 行位置固定（50 / 90）
+     *   122 分隔线
+     *   128 回答，4 行位置固定（128 / 168 / 208 / 248）
+     * 三个阶段只有文字变化，排版一动都不动 —— 屏上永远是同一页。 */
     ui_clear(fb, 1);
 
-    /* 顶部一行小字是识别结果：让用户确认「我说的话它听对了没有」 */
-    if (heard != NULL && heard[0] != '\0') {
-        char head[80];
-        snprintf(head, sizeof(head), "你说：%s", heard);
-        font_draw(fb, head, MARGIN_X, 10, FONT_S, 1);
+    const char *tag = (stage == ONCALL_STAGE_LISTEN) ? "在听"
+                    : (stage == ONCALL_STAGE_THINK)  ? "在想"
+                                                     : "在说";
+    font_draw(fb, tag, MARGIN_X, 6, FONT_S, 1);
+
+    /* 录音中给个实心方块：屏不发声，总得有个东西证明它真在采 */
+    if (stage == ONCALL_STAGE_LISTEN) {
+        ui_fill_rect(fb, RIGHT_X - 9, 7, 9, 9, 1);
     }
 
-    ui_hline(fb, MARGIN_X, 32, RIGHT_X - MARGIN_X, 1);
+    ui_hline(fb, MARGIN_X, 26, RIGHT_X - MARGIN_X, 1);
+
+    font_draw(fb, "你说", MARGIN_X, 32, FONT_S, 1);
+    if (heard != NULL && heard[0] != '\0') {
+        draw_wrapped(fb, heard, MARGIN_X, 50, RIGHT_X - MARGIN_X, 2, 40);
+    }
+
+    ui_hline(fb, MARGIN_X, 122, RIGHT_X - MARGIN_X, 1);
 
     if (reply != NULL && reply[0] != '\0') {
-        draw_wrapped(fb, reply, MARGIN_X, 46, RIGHT_X - MARGIN_X, 5);
+        draw_wrapped(fb, reply, MARGIN_X, 134, RIGHT_X - MARGIN_X, 4, 40);
+    } else if (stage == ONCALL_STAGE_LISTEN) {
+        /* 四根高低不齐的柱子占位，表示正在采：位置就在回答区，不另起一页 */
+        static const int bars[] = {10, 22, 32, 16};
+        int              x      = UI_W / 2 - 32;
+        for (int i = 0; i < 4; i++) {
+            ui_fill_rect(fb, x + i * 18, 200 - bars[i], 10, bars[i], 1);
+        }
     } else {
-        /* 还没收到回答：给一个明确的过程反馈 */
         const char *wait = "正在想…";
         int         ww   = font_text_width(wait, FONT_M);
-        font_draw(fb, wait, (UI_W - ww) / 2, 152, FONT_M, 1);
+        font_draw(fb, wait, (UI_W - ww) / 2, 156, FONT_M, 1);
     }
 }

@@ -58,12 +58,17 @@ void oncall_ui_boot(uint8_t *fb, const char *title, const char *line1, const cha
 void oncall_ui_answer(uint8_t *fb, const char *question, const char *value, int progress,
                       const char *const *lines, int line_count);
 
-/* 听中页：按下说话时的即时反馈，避免按了没反应 */
-void oncall_ui_listen(uint8_t *fb);
+/* 对话页的三个阶段。三个阶段共用同一副骨架，只在文字上变化：
+ * 各用一套版式的话，屏上看着就像~~两三个页面来回跳~~，像坏了。 */
+typedef enum {
+    ONCALL_STAGE_LISTEN = 0, /* 在听：右上角实心方块 + 四根柱 */
+    ONCALL_STAGE_THINK = 1,  /* 在想：问题已上屏，回答区给过程反馈 */
+    ONCALL_STAGE_SPEAK = 2,  /* 在说：回答逐字长出来 */
+} oncall_stage_e;
 
-/* 语音页：顶部一行是「听你说出来的字」，下面大段是回答。
- * heard 为空时顶部留白；reply 为空时中间显示「正在想…」。 */
-void oncall_ui_voice(uint8_t *fb, const char *heard, const char *reply);
+/* 对话页：固定骨架 = 状态行 / 问题区（2 行）/ 分隔线 / 回答区（4 行）。
+ * 布局在整个对话过程中不移动，只有文字在变。 */
+void oncall_ui_voice(uint8_t *fb, oncall_stage_e stage, const char *heard, const char *reply);
 
 /* 状态明细页：和首页灯位区同一套版式（符号 + 名称 + 右对齐值），
  * 只是多了顶部一行标题，看起来是同一个产品而不是两个页面 */

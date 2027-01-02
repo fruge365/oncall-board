@@ -117,6 +117,7 @@ static TDL_DISP_HANDLE_T sg_disp = NULL;
 static volatile int      sg_dirty     = 1;
 static volatile int      sg_page      = PAGE_HOME;
 static volatile int      sg_voice     = VOICE_IDLE;
+static volatile uint32_t sg_last_flush = 0;
 static volatile int      sg_listening = 0;   /* 本地降级模式的「在听」 */
 static volatile int      sg_net_up    = 0;   /* MQTT 是否已连上 */
 static volatile int      sg_ai_ready  = 0;   /* ai_chat 是否初始化成功 */
@@ -247,13 +248,39 @@ static void build_time_strings(char *clock, int cn, char *date, int dn)
     snprintf(date, dn, "%s %02d-%02d", wd[w], tm.tm_mon + 1, tm.tm_mday);
 }
 
+/* ---------------- 语音状态锁存 ---------------- */
+
+/* 一轮对话只许往前走：听 → 想 → 说。
+ * TTS 的 PLAY/TEXT 事件和 ASR 事件是两路异步流，交错起来会产生
+ * 「说 → 想」这种假回退；原来直接给 sg_voice 赋值，屏上就在两套版式
+ * 之间来回切。现在回退一律吞掉，页面只有一条推进路径。 */
+static void voice_enter(int st)
+{
+    sg_voice = st;
+    sg_dirty = 1;
+}
+
+static void voice_advance(int st)
+{
+    if (st > sg_voice) {
+        sg_voice = st;
+        sg_dirty = 1;
+    }
+}
+
+static void voice_stop(void)
+{
+    sg_voice = VOICE_IDLE;
+    sg_dirty = 1;
+}
+
 /* ---------------- 语音事件 ---------------- */
 
 #if defined(ENABLE_AI_COMPONENTS) && (ENABLE_AI_COMPONENTS == 1)
-static void append_reply(const AI_NOTIFY_TEXT_T *t)
+static int append_reply(const AI_NOTIFY_TEXT_T *t)
 {
     if (t == NULL || t->data == NULL || t->datalen == 0) {
-        return;
+        return 0;
     }
 
     int cur = (int)strlen(sg_reply);
@@ -263,11 +290,12 @@ static void append_reply(const AI_NOTIFY_TEXT_T *t)
         n = (int)sizeof(sg_reply) - 1 - cur;
     }
     if (n <= 0) {
-        return;
+        return 0;
     }
 
     memcpy(sg_reply + cur, t->data, n);
     sg_reply[cur + n] = '\0';
+    return n;
 }
 
 static void ai_evt_cb(AI_NOTIFY_EVENT_T *evt)
@@ -283,17 +311,23 @@ static void ai_evt_cb(AI_NOTIFY_EVENT_T *evt)
         int st = (int)(uintptr_t)evt->data;
 
         if (st == AI_MODE_STATE_LISTEN) {
-            sg_voice   = VOICE_LISTEN;
-            sg_heard[0] = '\0';
-            sg_reply[0] = '\0';
+            /* 同一个状态会被反复上报（心跳）：重复上报就不要再清一次文字，
+             * 否则已经长出来的回答被清空，屏上看着就是「闪一下变空」 */
+            if (sg_voice != VOICE_LISTEN) {
+                sg_heard[0] = '\0';
+                sg_reply[0] = '\0';
+                /* 新的一轮开始，上一轮那个「6 秒后清屏」的定时器必须撤销，
+                 * 否则它到点会把这一轮刚识别出来的字清掉 */
+                sg_home_at = 0;
+                voice_enter(VOICE_LISTEN);
+            }
         } else if (st == AI_MODE_STATE_THINK) {
-            sg_voice = VOICE_THINK;
+            voice_advance(VOICE_THINK);
         } else if (st == AI_MODE_STATE_SPEAK) {
-            sg_voice = VOICE_SPEAK;
-        } else {
-            sg_voice = VOICE_IDLE;
+            voice_advance(VOICE_SPEAK);
         }
-        sg_dirty = 1;
+        /* IDLE 不在这里直接收：收到 IDLE 时 TTS 可能还有尾巴，
+         * 由 PLAY_END / ASR 出错收尾，避免「说 → idle → 说」来回跳 */
     } break;
 
     /* 识别成功：event->data 直接就是用户说的那句话 */
@@ -304,17 +338,15 @@ static void ai_evt_cb(AI_NOTIFY_EVENT_T *evt)
             memcpy(sg_heard, t->data, n);
             sg_heard[n] = '\0';
         }
-        sg_voice = VOICE_THINK;
-        sg_dirty = 1;
+        voice_advance(VOICE_THINK);
     } break;
 
     case AI_USER_EVT_ASR_EMPTY:
     case AI_USER_EVT_ASR_ERROR: {
         sg_heard[0] = '\0';
         snprintf(sg_reply, sizeof(sg_reply), "没听清，请再说一遍");
-        sg_voice  = VOICE_IDLE;
+        voice_stop();
         sg_home_at = now_ms() + 5000;
-        sg_dirty  = 1;
     } break;
 
     /* LLM 回答是流式回来的：START 清空、DATA 追加、STOP 收尾 */
@@ -323,17 +355,18 @@ static void ai_evt_cb(AI_NOTIFY_EVENT_T *evt)
     case AI_USER_EVT_TEXT_STREAM_STOP: {
         if (evt->type == AI_USER_EVT_TEXT_STREAM_START) {
             sg_reply[0] = '\0';
-            sg_voice    = VOICE_SPEAK;
+            voice_advance(VOICE_SPEAK);
         }
-        append_reply(t);
-        sg_dirty = 1;
+        /* 只有真的追加到字才重绘：空分片也置 dirty 的话，屏会白刷一整屏 */
+        if (append_reply(t) > 0) {
+            sg_dirty = 1;
+        }
     } break;
 
     /* 一句话播完：留几秒让人看完文字，再自己回首页 */
     case AI_USER_EVT_PLAY_END: {
-        sg_voice   = VOICE_IDLE;
+        voice_stop();
         sg_home_at = now_ms() + 6000;
-        sg_dirty   = 1;
     } break;
 
     default:
@@ -406,28 +439,25 @@ static OPERATE_RET flush_frame(TDL_DISP_HANDLE_T disp)
 
 static void draw_current_page(void)
 {
-    /* 语音优先：只要不在空闲态，屏就该反映「在听 / 在想 / 在说」 */
+    /* 对话期间屏上永远是同一个页面：在听 / 在想 / 在说共用一副骨架，
+     * 只有文字在变，版式不动 —— 看起来是一个页面在推进，不是几页来回跳 */
     if (sg_voice == VOICE_LISTEN) {
-        oncall_ui_listen(sg_fb);
+        oncall_ui_voice(sg_fb, ONCALL_STAGE_LISTEN, sg_heard, NULL);
         return;
     }
     if (sg_voice == VOICE_THINK) {
-        oncall_ui_voice(sg_fb, sg_heard, NULL);
-        return;
-    }
-    if (sg_voice == VOICE_SPEAK) {
-        oncall_ui_voice(sg_fb, sg_heard, sg_reply);
+        oncall_ui_voice(sg_fb, ONCALL_STAGE_THINK, sg_heard, NULL);
         return;
     }
 
-    /* 空闲但屏上还留着一条回答（播完的 6 秒内）：继续显示，别一闪就没了 */
-    if (sg_reply[0] != '\0' && sg_home_at != 0) {
-        oncall_ui_voice(sg_fb, sg_heard, sg_reply);
+    /* 在说，或说完了还留着答案看几秒：都是同一个对话页 */
+    if (sg_voice == VOICE_SPEAK || (sg_reply[0] != '\0' && sg_home_at != 0)) {
+        oncall_ui_voice(sg_fb, ONCALL_STAGE_SPEAK, sg_heard, sg_reply);
         return;
     }
 
     if (sg_listening) {
-        oncall_ui_listen(sg_fb);
+        oncall_ui_voice(sg_fb, ONCALL_STAGE_LISTEN, sg_heard, NULL);
         return;
     }
 
@@ -613,12 +643,16 @@ static void ui_task(void *arg)
             sg_dirty    = 1;
         }
 
-        if (sg_dirty) {
+        /* 墨水屏整屏刷一次实测 570-820ms。比这更快地重复刷新，屏还没刷完
+         * 就又来一帧，残影叠上去就是花屏。这里卡住最小间隔 900ms：
+         * 这期间所有变化只攒在状态里，到点一次画完、一次刷完。 */
+        if (sg_dirty && (sg_last_flush == 0 || (int32_t)(now_ms() - sg_last_flush) >= 900)) {
             sg_dirty = 0;
             draw_current_page();
             if (sg_disp != NULL) {
                 flush_frame(sg_disp);
             }
+            sg_last_flush = now_ms();
         }
 
         tal_system_sleep(50);

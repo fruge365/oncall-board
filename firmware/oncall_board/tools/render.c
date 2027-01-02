@@ -121,13 +121,13 @@ int main(void)
     oncall_ui_status(fb, "系统状态 · 1 项异常", lamps, 4);
     dump_pbm("/tmp/ui_status_down.pbm");
 
-    oncall_ui_listen(fb);
+    oncall_ui_voice(fb, ONCALL_STAGE_LISTEN, NULL, NULL);
     dump_pbm("/tmp/ui_listen.pbm");
 
-    oncall_ui_voice(fb, "云主机现在什么情况", NULL);
+    oncall_ui_voice(fb, ONCALL_STAGE_THINK, "云主机现在什么情况", NULL);
     dump_pbm("/tmp/ui_voice_think.pbm");
 
-    oncall_ui_voice(fb, "云主机现在什么情况",
+    oncall_ui_voice(fb, ONCALL_STAGE_SPEAK, "云主机现在什么情况",
                     "云主机在线，8081 端口刚探测通过。代码仓库和备份任务还没接数据源，暂时显示 --。");
     dump_pbm("/tmp/ui_voice_reply.pbm");
 
